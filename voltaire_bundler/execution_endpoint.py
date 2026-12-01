@@ -446,7 +446,12 @@ class ExecutionEndpoint(Endpoint):
             user_operation.call_gas_limit = int(call_gas_limit_hex, 16)
             user_operation.pre_verification_gas = int(preverification_gas_hex, 16)
             user_operation.verification_gas_limit = int(verification_gas_hex, 16)
-            eip8037.check_operation_fits(user_operation)
+            eip8037.check_operation_fits(
+                user_operation,
+                await gas_manager.bundle_gas_for_pre_verification_gas(
+                    user_operation, entrypoint
+                ),
+            )
 
         return estimated_gas_json
 
@@ -502,7 +507,16 @@ class ExecutionEndpoint(Endpoint):
                 f"UserOperation max gas {max_gas} "
                 f"is larger than {MAX_GAS_PER_USER_OPERATION}",
             )
-        eip8037.check_operation_fits(user_operation)
+        if eip8037.enabled:
+            # what the bundle transaction carries of preVerificationGas,
+            # not the L1 data fee of an OP-stack chain
+            eip8037.check_operation_fits(
+                user_operation,
+                await local_mempool.user_operation_handler.gas_manager
+                .bundle_gas_for_pre_verification_gas(
+                    user_operation, local_mempool.entrypoint
+                ),
+            )
 
         user_operation_hash = await local_mempool.add_user_operation(
             user_operation

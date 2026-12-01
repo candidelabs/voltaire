@@ -1273,8 +1273,24 @@ class BundlerManager:
 
         bundle_calldata_init_gas = calculate_bundle_calldata_init_gas(call_data)
         bundle_gas_limit = 0
-        for user_operation in user_operations:
-            bundle_gas_limit += user_operation.get_max_gas_with_pre_verification_gas()
+        # preVerificationGas counts towards the gas limit only for the gas
+        # the bundle really burns: on OP-stack chains the L1 data fee part
+        # of it is not gas the transaction carries (see
+        # GasManager.bundle_gas_for_pre_verification_gas)
+        gas_manager = self._gas_manager_for_entrypoint(entrypoint)
+        pre_verification_gases = await asyncio.gather(*(
+            gas_manager.bundle_gas_for_pre_verification_gas(
+                user_operation, entrypoint
+            )
+            for user_operation in user_operations
+        ))
+        for user_operation, pre_verification_gas in zip(
+            user_operations, pre_verification_gases
+        ):
+            bundle_gas_limit += (
+                user_operation.get_max_gas_without_pre_verification_gas()
+                + pre_verification_gas
+            )
 
         bundle_gas_limit += 50_000 + bundle_calldata_init_gas
         if self.chain_id in (5031, 50312):  # Somnia
@@ -1478,6 +1494,16 @@ class BundlerManager:
             + str(result["error"])
         )
         return None, None, None, []
+
+    def _gas_manager_for_entrypoint(self, entrypoint: Address):
+        for mempool_manager in (
+            self.local_mempool_manager_v9,
+            self.local_mempool_manager_v8,
+            self.local_mempool_manager_v7,
+        ):
+            if entrypoint == mempool_manager.entrypoint:
+                return mempool_manager.user_operation_handler.gas_manager
+        return self.local_mempool_manager_v6.user_operation_handler.gas_manager
 
     def bundle_transaction_gas(self, bundle_gas_limit: int) -> int:
         """Gas the bundle transaction carries: the bundle gas limit times the

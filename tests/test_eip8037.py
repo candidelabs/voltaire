@@ -160,7 +160,9 @@ def _bundle_manager() -> BundlerManager:
     manager.user_operations_to_ban = {}
     manager.local_mempool_manager_v9 = SimpleNamespace(entrypoint="0x" + "09" * 20)
     manager.local_mempool_manager_v8 = SimpleNamespace(entrypoint="0x" + "08" * 20)
-    manager.local_mempool_manager_v7 = SimpleNamespace(entrypoint=ENTRYPOINT)
+    manager.local_mempool_manager_v7 = SimpleNamespace(
+        entrypoint=ENTRYPOINT,
+        user_operation_handler=SimpleNamespace(gas_manager=_gas_manager()))
     return manager
 
 
@@ -322,6 +324,9 @@ def _endpoint(gas_manager):
         gas_manager=gas_manager)
     endpoint.user_operation_handler_v6 = None
     endpoint.local_mempool_manager_v7 = SimpleNamespace(
+        entrypoint=ENTRYPOINT,
+        user_operation_handler=SimpleNamespace(
+            gas_manager=gas_manager or _gas_manager()),
         add_user_operation=AsyncMock(return_value="0x" + "ab" * 32))
     endpoint.local_mempool_manager_v6 = None
     return endpoint
@@ -388,7 +393,10 @@ async def test_estimation_rejects_a_quote_that_cannot_be_bundled(eip8037_flag):
     from voltaire_bundler.bundle.exceptions import ValidationException
     quote = (hex(5_000_000), hex(3_000_000), hex(9_000_000))
     gas_manager = SimpleNamespace(
-        estimate_user_operation_gas=AsyncMock(return_value=quote))
+        estimate_user_operation_gas=AsyncMock(return_value=quote),
+        # not an OP-stack chain: preVerificationGas is carried in full
+        bundle_gas_for_pre_verification_gas=(
+            _gas_manager().bundle_gas_for_pre_verification_gas))
     endpoint = _endpoint(gas_manager)
     request = [_op_json(0, 0, 0), ENTRYPOINT, None]
     eip8037_flag(False)

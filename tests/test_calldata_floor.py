@@ -197,7 +197,9 @@ async def test_bundle_gas_limit_covers_the_handleops_floor(floors):
     manager.user_operations_to_ban = {}
     manager.local_mempool_manager_v9 = SimpleNamespace(entrypoint="0x" + "09" * 20)
     manager.local_mempool_manager_v8 = SimpleNamespace(entrypoint="0x" + "08" * 20)
-    manager.local_mempool_manager_v7 = SimpleNamespace(entrypoint=ENTRYPOINT_V7)
+    manager.local_mempool_manager_v7 = SimpleNamespace(
+        entrypoint=ENTRYPOINT_V7,
+        user_operation_handler=SimpleNamespace(gas_manager=_gas_manager("v7")))
     ops = [_op_v7(cgl=5_000, vgl=5_000, pvg=5_000, call_data="0x" + "ab" * 8000)]
 
     async def ok(nodes_urls, method, params, *args):
