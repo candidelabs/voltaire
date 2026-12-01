@@ -160,7 +160,9 @@ def _bundle_manager() -> BundlerManager:
     manager.user_operations_to_ban = {}
     manager.local_mempool_manager_v9 = SimpleNamespace(entrypoint="0x" + "09" * 20)
     manager.local_mempool_manager_v8 = SimpleNamespace(entrypoint="0x" + "08" * 20)
-    manager.local_mempool_manager_v7 = SimpleNamespace(entrypoint=ENTRYPOINT)
+    manager.local_mempool_manager_v7 = SimpleNamespace(
+        entrypoint=ENTRYPOINT,
+        user_operation_handler=SimpleNamespace(gas_manager=_gas_manager()))
     return manager
 
 

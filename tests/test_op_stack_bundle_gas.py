@@ -1,0 +1,115 @@
+"""On OP-stack chains the L1 data fee is quoted inside preVerificationGas
+(l1_fee / l2_gas_price) but is charged by the chain on top of the
+transaction's gas, so the bundle transaction must not carry it in its gas
+limit. With a tiny L2 gas price (op sepolia) the conversion reaches tens of
+millions of gas and a bundle carrying it is rejected by every node with
+"exceeds block gas limit" / "gas limit too high"."""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from voltaire_bundler.bundle.bundle_manager import BundlerManager
+from voltaire_bundler.gas.gas_manager_v7v8v9 import GasManagerV7V8V9
+from voltaire_bundler.gas.gas_price_cache import GasPriceCache
+from voltaire_bundler.user_operation.user_operation_v7v8v9 import \
+    UserOperationV7V8V9
+
+OP_SEPOLIA = 11155420
+ARBITRUM_ONE = 42161
+SEPOLIA = 11155111
+NODE = ["http://localhost:8545"]
+BUNDLER = "0x3Cfdc212769c890907bcE93d3d8c2C53De6a7a89"
+ENTRYPOINT = "0x0000000071727De22E5E9d8BAf0edAc6f37da032"
+SENDER = "0xE96E4060Ff401b702f9b229087C9cfA2Af056C1f"
+# the preVerificationGas of the op sepolia operation that could not be
+# bundled: ~67.7M, nearly all of it the L1 data fee in L2 gas units
+L1_HEAVY_PVG = 0x4099f65
+CGL, VGL = 0x9d20, 0x1da59
+
+
+def _op(pvg: int) -> UserOperationV7V8V9:
+    return UserOperationV7V8V9({
+        "sender": SENDER, "nonce": "0xb03b", "callData": "0x" + "ab" * 516,
+        "callGasLimit": hex(CGL), "verificationGasLimit": hex(VGL),
+        "preVerificationGas": hex(pvg), "maxFeePerGas": "0x1250ac",
+        "maxPriorityFeePerGas": "0x124f80", "signature": "0x" + "11" * 77,
+        "factory": None, "factoryData": None, "paymaster": None,
+        "paymasterVerificationGasLimit": None,
+        "paymasterPostOpGasLimit": None, "paymasterData": None,
+        "eip7702Auth": None,
+    })
+
+
+def _gas_manager(chain_id: int) -> GasManagerV7V8V9:
+    return GasManagerV7V8V9(
+        NODE, chain_id, BUNDLER, False, 10_000_000, 30_000_000,
+        GasPriceCache(NODE, chain_id, False, 10.0))
+
+
+def _bundle_manager(chain_id: int) -> BundlerManager:
+    manager = object.__new__(BundlerManager)
+    manager.chain_id = chain_id
+    manager.bundle_gas_estimation_multiplier = 1.1
+    manager.conditional_rpc = None
+    manager.ethereum_node_urls = NODE
+    manager.user_operations_to_ban = {}
+    manager.local_mempool_manager_v9 = SimpleNamespace(entrypoint="0x" + "09" * 20)
+    manager.local_mempool_manager_v8 = SimpleNamespace(entrypoint="0x" + "08" * 20)
+    manager.local_mempool_manager_v7 = SimpleNamespace(
+        entrypoint=ENTRYPOINT,
+        user_operation_handler=SimpleNamespace(
+            gas_manager=_gas_manager(chain_id)))
+    return manager
+
+
+async def _bundle_gas_limit(chain_id: int, op: UserOperationV7V8V9) -> int:
+    manager = _bundle_manager(chain_id)
+
+    async def ok(nodes_urls, method, params, *args):
+        """The pre-check succeeds."""
+        return {"result": "0x"}
+
+    with patch(
+        "voltaire_bundler.bundle.bundle_manager.send_rpc_request_to_eth_client",
+        new_callable=AsyncMock, side_effect=ok,
+    ):
+        _, bundle_gas_limit, _, _ = \
+            await manager.create_bundle_calldata_and_estimate_gas(
+                [op], BUNDLER, ENTRYPOINT, 0)
+    assert bundle_gas_limit is not None
+    return bundle_gas_limit
+
+
+@pytest.mark.asyncio
+async def test_op_stack_bundle_does_not_carry_the_l1_fee_gas():
+    """The bundle of an operation whose preVerificationGas is ~67.7M of L1
+    fee is sent with the gas it really needs, far below the block gas
+    limit and the 2**24 transaction gas cap."""
+    op = _op(L1_HEAVY_PVG)
+    gas_used = _gas_manager(OP_SEPOLIA).calc_base_preverification_gas(op)
+    bundle_gas_limit = await _bundle_gas_limit(OP_SEPOLIA, op)
+    assert bundle_gas_limit < 1_000_000
+    # still covers the operation's limits and its real overhead
+    assert bundle_gas_limit >= CGL + VGL + gas_used
+
+
+@pytest.mark.asyncio
+async def test_op_stack_bundle_gas_is_bounded_by_the_operation_pvg():
+    """An operation accepted with less preVerificationGas than the
+    bundler's own overhead figure (tolerance) doesn't add more than it
+    declared."""
+    op = _op(1_000)
+    assert await _gas_manager(OP_SEPOLIA).bundle_gas_for_pre_verification_gas(
+        op, ENTRYPOINT) == 1_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chain_id", [SEPOLIA, ARBITRUM_ONE])
+async def test_other_chains_keep_the_whole_pvg_in_the_bundle_gas(chain_id):
+    """Elsewhere preVerificationGas is carried in full: on Arbitrum the L1
+    component is part of the gas the transaction must provide."""
+    op = _op(L1_HEAVY_PVG)
+    assert await _gas_manager(chain_id).bundle_gas_for_pre_verification_gas(
+        op, ENTRYPOINT) == L1_HEAVY_PVG
+    assert await _bundle_gas_limit(chain_id, op) > L1_HEAVY_PVG

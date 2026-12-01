@@ -36,6 +36,20 @@ def _min_accepting_tolerance(effective_fee: int, block_max_fee: int) -> int:
     return 100
 
 
+# OP-stack chains whose L1 data fee is estimated into preVerificationGas.
+# The fee is charged by the chain on top of gasLimit * gasPrice, it is not
+# gas the transaction has to carry (unlike Arbitrum, where the L1 component
+# is part of the transaction's gas limit).
+OP_STACK_CHAIN_IDS = frozenset({
+    10,        # op mainnet
+    11155420,  # op sepolia
+    8453,      # base
+    84532,     # base sepolia
+    480,       # world chain
+    4801,      # world chain sepolia
+})
+
+
 class GasManager(ABC, Generic[UserOperationType]):
     ethereum_node_urls: list[str]
     chain_id: int
@@ -229,14 +243,7 @@ class GasManager(ABC, Generic[UserOperationType]):
                 )
 
                 # op chains (optimism, optimism sepolia, base, world chain)
-                if (
-                    self.chain_id == 10 or  # op mainnet
-                    self.chain_id == 11155420 or  # op sepolia
-                    self.chain_id == 8453 or  # base
-                    self.chain_id == 84532 or  # base sepolia
-                    self.chain_id == 480 or  # world chain
-                    self.chain_id == 4801  # world chain sepolia
-                ):
+                if self.chain_id in OP_STACK_CHAIN_IDS:
                     l1_gas = await self.calc_l1_gas_estimate_optimism(
                         handleops_calldata,
                         latest_block_number_hex
@@ -259,9 +266,9 @@ class GasManager(ABC, Generic[UserOperationType]):
         # gas the bundle really uses for the operation; the L1 data fee
         # of a rollup is not (it is a fee charged in gas units)
         gas_used_preverification_gas = (
-            base_preverification_gas
-            + await self._eip7702_authorization_gas(user_operation)
-            + await self._zero_deposit_refund_gas(user_operation, entrypoint)
+            await self._gas_used_preverification_gas(
+                user_operation, entrypoint, base_preverification_gas
+            )
         )
         calculated_preverification_gas = (
             gas_used_preverification_gas + l1_gas
@@ -282,6 +289,51 @@ class GasManager(ABC, Generic[UserOperationType]):
         )
 
         return adjusted_preverification_gas
+
+    async def _gas_used_preverification_gas(
+        self,
+        user_operation: UserOperationType,
+        entrypoint: str,
+        base_preverification_gas: int | None = None,
+    ) -> int:
+        """The part of preVerificationGas the bundle transaction really
+        burns for the operation: its share of the intrinsic/calldata gas
+        and the EntryPoint overhead, its EIP-7702 tuple and the
+        zero-deposit refund. Excludes a rollup's L1 data fee."""
+        if base_preverification_gas is None:
+            base_preverification_gas = self.calc_base_preverification_gas(
+                user_operation
+            )
+        return (
+            base_preverification_gas
+            + await self._eip7702_authorization_gas(user_operation)
+            + await self._zero_deposit_refund_gas(user_operation, entrypoint)
+        )
+
+    async def bundle_gas_for_pre_verification_gas(
+        self, user_operation: UserOperationType, entrypoint: str
+    ) -> int:
+        """What the operation's preVerificationGas adds to the gas limit of
+        the bundle transaction.
+
+        Everywhere but the OP stack that is the preVerificationGas itself.
+        On OP-stack chains most of it is the L1 data fee converted to L2
+        gas units (l1_fee / l2_gas_price), which the chain charges on top
+        of the transaction's gas and which the transaction doesn't have to
+        carry. When the L2 gas price is tiny against the L1 fee (op sepolia:
+        ~0.001 gwei) that conversion reaches tens of millions of gas, and a
+        bundle carrying it is above the block gas limit and the EIP-7825
+        transaction gas cap, so no node accepts it. Only the gas the
+        operation really uses is carried there."""
+        pre_verification_gas = user_operation.pre_verification_gas
+        if self.chain_id not in OP_STACK_CHAIN_IDS:
+            return pre_verification_gas
+        return min(
+            pre_verification_gas,
+            await self._gas_used_preverification_gas(
+                user_operation, entrypoint
+            ),
+        )
 
     async def _zero_deposit_refund_gas(
         self, user_operation: UserOperationType, entrypoint: str
