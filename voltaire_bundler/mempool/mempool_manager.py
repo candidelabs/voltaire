@@ -216,30 +216,22 @@ class LocalMempoolManager():
         # preVerificationGas counts for what the bundle transaction carries
         # of it, as in the bundle manager: on OP-stack chains that excludes
         # the L1 data fee (GasManager.bundle_gas_for_pre_verification_gas;
-        # it only reads the node on those chains).
-        bundle_pre_verification_gases: list[int | None] = (
-            [None] * len(candidates)
-        )
-        if eip8037.enabled:
-            gas_manager = self.user_operation_handler.gas_manager
-            bundle_pre_verification_gases = list(await asyncio.gather(*(
-                gas_manager.bundle_gas_for_pre_verification_gas(
-                    op, self.entrypoint
-                )
-                for op in candidates
-            )))
+        # it only reads the node on those chains, so it is priced only for
+        # candidates that passed the limits-only check above it).
+        gas_manager = self.user_operation_handler.gas_manager
         accumulated = 0
         bundle_gas = eip8037.BUNDLE_OVERHEAD_GAS
         user_operations: list[UserOperation] = []
-        for op, bundle_pre_verification_gas in zip(
-            candidates, bundle_pre_verification_gases
-        ):
+        for op in candidates:
             op_max = op.get_max_gas_without_pre_verification_gas()
             if accumulated + op_max > max_compined_bundle_user_operations_gas_limit:
                 continue
             if eip8037.enabled:
                 op_bundle_gas = eip8037.operation_bundle_gas(
-                    op, bundle_pre_verification_gas
+                    op,
+                    await gas_manager.bundle_gas_for_pre_verification_gas(
+                        op, self.entrypoint
+                    ),
                 )
                 if bundle_gas + op_bundle_gas > eip8037.TX_GAS_LIMIT_CAP:
                     continue

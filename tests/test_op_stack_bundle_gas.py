@@ -119,18 +119,62 @@ async def test_other_chains_keep_the_whole_pvg_in_the_bundle_gas(chain_id):
 
 # ------------------------------------------------------------- --eip8037
 
+def _eip8037_with_deposit(deposit_hex: str):
+    """--eip8037 on, with the sender's EntryPoint deposit (read to price
+    the zero-deposit refund) answered as ``deposit_hex``."""
+    async def deposit(nodes_urls, method, params, *args):
+        return {"result": deposit_hex}
+
+    return patch.object(eip8037, "enabled", True), patch(
+        "voltaire_bundler.gas.gas_manager.send_rpc_request_to_eth_client",
+        new_callable=AsyncMock, side_effect=deposit,
+    )
+
+
 @pytest.fixture
 def eip8037_enabled():
-    """--eip8037 on, with the sender's EntryPoint deposit (read to price
-    the zero-deposit refund) answered as funded."""
-    async def funded(nodes_urls, method, params, *args):
-        return {"result": hex(10**18)}
-
-    with patch.object(eip8037, "enabled", True), patch(
-        "voltaire_bundler.gas.gas_manager.send_rpc_request_to_eth_client",
-        new_callable=AsyncMock, side_effect=funded,
-    ):
+    """--eip8037 on, the sender's EntryPoint deposit funded."""
+    flag, rpc = _eip8037_with_deposit(hex(10**18))
+    with flag, rpc:
         yield
+
+
+@pytest.fixture
+def eip8037_zero_deposit():
+    """--eip8037 on, the sender's EntryPoint deposit zero."""
+    flag, rpc = _eip8037_with_deposit("0x0")
+    with flag, rpc:
+        yield
+
+
+@pytest.mark.asyncio
+async def test_op_stack_bundle_gas_carries_the_zero_deposit_refund(
+    eip8037_zero_deposit,
+):
+    """The refund that re-creates a zero-deposit sender's slot is gas the
+    bundle really burns, so it is carried on top of the base overhead, and
+    still never beyond the operation's own preVerificationGas."""
+    gas_manager = _gas_manager(OP_SEPOLIA)
+    op = _op(L1_HEAVY_PVG)
+    base = gas_manager.calc_base_preverification_gas(op)
+    carried = await gas_manager.bundle_gas_for_pre_verification_gas(
+        op, ENTRYPOINT)
+    assert carried == base + eip8037.ZERO_DEPOSIT_REFUND_GAS
+    assert carried <= op.pre_verification_gas
+    # capped by a preVerificationGas between the two figures
+    capped = _op(base + 1)
+    assert await gas_manager.bundle_gas_for_pre_verification_gas(
+        capped, ENTRYPOINT) == base + 1
+
+
+@pytest.mark.asyncio
+async def test_op_stack_bundle_gas_has_no_refund_for_a_funded_sender(
+    eip8037_enabled,
+):
+    gas_manager = _gas_manager(OP_SEPOLIA)
+    op = _op(L1_HEAVY_PVG)
+    assert await gas_manager.bundle_gas_for_pre_verification_gas(
+        op, ENTRYPOINT) == gas_manager.calc_base_preverification_gas(op)
 
 
 @pytest.mark.asyncio
