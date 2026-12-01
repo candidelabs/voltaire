@@ -66,14 +66,16 @@ def operation_bundle_gas_limit() -> int:
     return TX_GAS_LIMIT_CAP - BUNDLE_OVERHEAD_GAS
 
 
-def check_operation_fits(user_operation: Any) -> None:
+def check_operation_fits(
+    user_operation: Any, pre_verification_gas: int | None = None
+) -> None:
     """Raise ValidationException (InvalidFields) if the operation can never
     be bundled within the cap, so it is rejected at estimation and
     submission instead of sitting in the mempool unbundled. No-op unless
-    enabled."""
+    enabled. ``pre_verification_gas``: see operation_bundle_gas."""
     if not enabled:
         return
-    gas = operation_bundle_gas(user_operation)
+    gas = operation_bundle_gas(user_operation, pre_verification_gas)
     limit = operation_bundle_gas_limit()
     if gas > limit:
         raise ValidationException(
@@ -84,16 +86,27 @@ def check_operation_fits(user_operation: Any) -> None:
         )
 
 
-def operation_bundle_gas(user_operation: Any) -> int:
+def operation_bundle_gas(
+    user_operation: Any, pre_verification_gas: int | None = None
+) -> int:
     """Upper bound on what adding ``user_operation`` adds to a bundle's gas
     limit: its limits including preVerificationGas, its dynamic bytes at
-    the calldata price, and the encoding allowance."""
+    the calldata price, and the encoding allowance.
+
+    ``pre_verification_gas`` is what the operation's preVerificationGas
+    adds to the bundle transaction's gas, from
+    GasManager.bundle_gas_for_pre_verification_gas: on OP-stack chains the
+    L1 data fee part of it isn't carried by the transaction, so it doesn't
+    count against the cap. Defaults to the whole preVerificationGas."""
+    if pre_verification_gas is None:
+        pre_verification_gas = user_operation.pre_verification_gas
     dynamic_bytes = sum(
         len(getattr(user_operation, field, None) or b"")
         for field in _DYNAMIC_FIELDS
     )
     return (
-        user_operation.get_max_gas_with_pre_verification_gas()
+        user_operation.get_max_gas_without_pre_verification_gas()
+        + pre_verification_gas
         + CALLDATA_GAS_PER_BYTE * dynamic_bytes
         + PER_OPERATION_ENCODING_GAS
     )

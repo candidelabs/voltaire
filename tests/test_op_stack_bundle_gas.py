@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from voltaire_bundler.bundle.bundle_manager import BundlerManager
+from voltaire_bundler.bundle.exceptions import ValidationException
+from voltaire_bundler.gas import eip8037
 from voltaire_bundler.gas.gas_manager_v7v8v9 import GasManagerV7V8V9
 from voltaire_bundler.gas.gas_price_cache import GasPriceCache
 from voltaire_bundler.user_operation.user_operation_v7v8v9 import \
@@ -113,3 +115,53 @@ async def test_other_chains_keep_the_whole_pvg_in_the_bundle_gas(chain_id):
     assert await _gas_manager(chain_id).bundle_gas_for_pre_verification_gas(
         op, ENTRYPOINT) == L1_HEAVY_PVG
     assert await _bundle_gas_limit(chain_id, op) > L1_HEAVY_PVG
+
+
+# ------------------------------------------------------------- --eip8037
+
+@pytest.fixture
+def eip8037_enabled():
+    """--eip8037 on, with the sender's EntryPoint deposit (read to price
+    the zero-deposit refund) answered as funded."""
+    async def funded(nodes_urls, method, params, *args):
+        return {"result": hex(10**18)}
+
+    with patch.object(eip8037, "enabled", True), patch(
+        "voltaire_bundler.gas.gas_manager.send_rpc_request_to_eth_client",
+        new_callable=AsyncMock, side_effect=funded,
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_eip8037_fit_check_ignores_the_l1_fee_gas(eip8037_enabled):
+    """The 2**24 cap bounds what the bundle transaction carries, so an
+    OP-stack operation whose preVerificationGas is mostly L1 fee fits; the
+    same figure on a chain where it is carried in full doesn't."""
+    op = _op(L1_HEAVY_PVG)
+    carried = await _gas_manager(
+        OP_SEPOLIA).bundle_gas_for_pre_verification_gas(op, ENTRYPOINT)
+    eip8037.check_operation_fits(op, carried)
+    assert eip8037.operation_bundle_gas(op, carried) < 1_000_000
+    with pytest.raises(ValidationException):
+        eip8037.check_operation_fits(
+            op,
+            await _gas_manager(SEPOLIA).bundle_gas_for_pre_verification_gas(
+                op, ENTRYPOINT))
+    with pytest.raises(ValidationException):
+        eip8037.check_operation_fits(op)
+
+
+@pytest.mark.asyncio
+async def test_eip8037_packing_bound_covers_the_op_stack_bundle_gas(
+    eip8037_enabled,
+):
+    """Packing must never undershoot the gas limit the bundle manager
+    sets, with the chain-aware preVerificationGas on both sides."""
+    op = _op(L1_HEAVY_PVG)
+    carried = await _gas_manager(
+        OP_SEPOLIA).bundle_gas_for_pre_verification_gas(op, ENTRYPOINT)
+    bound = eip8037.BUNDLE_OVERHEAD_GAS + eip8037.operation_bundle_gas(
+        op, carried)
+    assert bound <= eip8037.TX_GAS_LIMIT_CAP
+    assert bound >= await _bundle_gas_limit(OP_SEPOLIA, op)
