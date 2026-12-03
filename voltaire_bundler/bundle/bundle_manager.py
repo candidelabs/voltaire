@@ -1349,10 +1349,11 @@ class BundlerManager:
             "to": "0xb01c6Ffdd1cb32c1007438D429cC070d129396D4",
             "data": call_data,
         }
-        if eip8037.enabled:
-            # the gas the transaction will carry: without it the node's default
-            # call gas hides state creation the real bundle has to pay for
-            params["gas"] = hex(self.bundle_transaction_gas(bundle_gas_limit))
+        # the gas the transaction will carry: without it the call runs with
+        # the node's default call gas, which hides a bundle gas limit that is
+        # too low for the EntryPoint ("AA95 out of gas") and, with --eip8037,
+        # state creation the real bundle has to pay for
+        params["gas"] = hex(self.bundle_transaction_gas(bundle_gas_limit))
         if (len(auth_list) > 0):
             params["authorizationList"] = auth_list
 

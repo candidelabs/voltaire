@@ -183,8 +183,9 @@ BUNDLE_RPC = "voltaire_bundler.bundle.bundle_manager.send_rpc_request_to_eth_cli
 @pytest.mark.asyncio
 async def test_bundle_pre_check_simulates_with_the_transaction_gas(eip8037_flag):
     """Without a gas value the pre-check runs under the node's default call
-    gas, which hides state creation; with the flag it runs at the gas the
-    transaction will carry."""
+    gas, which hides state creation and a bundle gas limit too low for the
+    EntryPoint (AA95); it runs at the gas the transaction will carry, with
+    or without the flag."""
     op = _op(1_469_122, 154_352, 50_468)
     for flag in (True, False):
         eip8037_flag(flag)
@@ -200,11 +201,8 @@ async def test_bundle_pre_check_simulates_with_the_transaction_gas(eip8037_flag)
             _, bundle_gas_limit, _, _ = \
                 await manager.create_bundle_calldata_and_estimate_gas(
                     [op], BUNDLER, ENTRYPOINT, 0)
-        if flag:
-            assert seen[0]["gas"] == hex(
-                manager.bundle_transaction_gas(bundle_gas_limit))
-        else:
-            assert "gas" not in seen[0]
+        assert seen[0]["gas"] == hex(
+            manager.bundle_transaction_gas(bundle_gas_limit))
 
 
 @pytest.mark.asyncio
