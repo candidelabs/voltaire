@@ -46,6 +46,11 @@ from ..mempool.reputation_manager import ReputationManager
 # set with a few stale entries returns immediately.
 MIN_INCLUSION_CHECK_AGE_S = 2.0
 
+# Upper bound on what the min-block proxy of the pre-send eth_call uses
+# besides copying the calldata: its block number check (a call to ArbSys on
+# Arbitrum) and the cold call to the EntryPoint.
+PRE_CHECK_PROXY_GAS = 10_000
+
 # Tx-pool rejections that mean "this node already holds a tx at this
 # nonce and the one we just sent does not displace it". Seen from a
 # single node they are ambiguous: either the earlier bundle really is
@@ -1349,10 +1354,13 @@ class BundlerManager:
             "to": "0xb01c6Ffdd1cb32c1007438D429cC070d129396D4",
             "data": call_data,
         }
-        if eip8037.enabled:
-            # the gas the transaction will carry: without it the node's default
-            # call gas hides state creation the real bundle has to pay for
-            params["gas"] = hex(self.bundle_transaction_gas(bundle_gas_limit))
+        # the gas the transaction will carry (see bundle_pre_check_gas):
+        # without it the call runs with the node's default call gas, which
+        # hides a bundle gas limit that is too low for the EntryPoint ("AA95
+        # out of gas") and, with --eip8037, state creation the real bundle
+        # has to pay for
+        params["gas"] = hex(
+            self.bundle_pre_check_gas(bundle_gas_limit, call_data))
         if (len(auth_list) > 0):
             params["authorizationList"] = auth_list
 
@@ -1515,6 +1523,30 @@ class BundlerManager:
         if self.chain_id in (5031, 50312):
             multiplier = max(multiplier, 1.5)
         gas = math.ceil(bundle_gas_limit * multiplier)
+        if eip8037.enabled:
+            gas = min(gas, eip8037.TX_GAS_LIMIT_CAP)
+        return gas
+
+    def bundle_pre_check_gas(self, bundle_gas_limit: int, call_data: str) -> int:
+        """Gas of the pre-send eth_call, which reaches the EntryPoint through
+        the min-block proxy instead of calling it directly as the bundle
+        transaction does. The proxy forwards all but 1/64 of its gas
+        (EIP-150) after copying the calldata to memory, so the call carries
+        64/63 of the transaction gas plus what the proxy itself uses: the
+        EntryPoint then has at least the gas the transaction gives it. Only
+        the simulation is compensated, the transaction keeps
+        bundle_transaction_gas. With --eip8037 it stays within 2**24, as gas
+        above that would fund a state-gas reservoir the bundle doesn't
+        have."""
+        words = (len(call_data) // 2 + 31) // 32
+        proxy_gas = (
+            PRE_CHECK_PROXY_GAS
+            + 6 * words + words * words // 512  # calldatacopy and its memory
+        )
+        gas = (
+            -(-self.bundle_transaction_gas(bundle_gas_limit) * 64 // 63)
+            + proxy_gas
+        )
         if eip8037.enabled:
             gas = min(gas, eip8037.TX_GAS_LIMIT_CAP)
         return gas

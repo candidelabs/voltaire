@@ -183,8 +183,9 @@ BUNDLE_RPC = "voltaire_bundler.bundle.bundle_manager.send_rpc_request_to_eth_cli
 @pytest.mark.asyncio
 async def test_bundle_pre_check_simulates_with_the_transaction_gas(eip8037_flag):
     """Without a gas value the pre-check runs under the node's default call
-    gas, which hides state creation; with the flag it runs at the gas the
-    transaction will carry."""
+    gas, which hides state creation and a bundle gas limit too low for the
+    EntryPoint (AA95); it runs at the gas the transaction will carry, with
+    or without the flag."""
     op = _op(1_469_122, 154_352, 50_468)
     for flag in (True, False):
         eip8037_flag(flag)
@@ -200,11 +201,24 @@ async def test_bundle_pre_check_simulates_with_the_transaction_gas(eip8037_flag)
             _, bundle_gas_limit, _, _ = \
                 await manager.create_bundle_calldata_and_estimate_gas(
                     [op], BUNDLER, ENTRYPOINT, 0)
-        if flag:
-            assert seen[0]["gas"] == hex(
-                manager.bundle_transaction_gas(bundle_gas_limit))
-        else:
-            assert "gas" not in seen[0]
+        call_data = seen[0]["data"]
+        assert seen[0]["gas"] == hex(
+            manager.bundle_pre_check_gas(bundle_gas_limit, call_data))
+        # the proxy forwards 63/64 of what is left after its own gas, which
+        # is at least what the transaction gives the EntryPoint
+        transaction_gas = manager.bundle_transaction_gas(bundle_gas_limit)
+        assert int(seen[0]["gas"], 16) * 63 // 64 > transaction_gas
+
+
+def test_bundle_pre_check_gas_stays_within_the_cap_with_the_flag(eip8037_flag):
+    """The 64/63 compensation never lifts the simulation above 2**24 with
+    --eip8037, where it would fund a state-gas reservoir."""
+    manager = _bundle_manager()
+    eip8037_flag(True)
+    assert manager.bundle_pre_check_gas(16_000_000, "0x") == \
+        eip8037.TX_GAS_LIMIT_CAP
+    eip8037_flag(False)
+    assert manager.bundle_pre_check_gas(16_000_000, "0x") > 17_600_000
 
 
 @pytest.mark.asyncio

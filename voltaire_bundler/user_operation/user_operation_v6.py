@@ -152,12 +152,20 @@ class UserOperationV6(UserOperation):
         return max_cost * self.max_fee_per_gas
 
     def get_max_gas_without_pre_verification_gas(self) -> int:
+        """Gas a bundle has to carry for this operation (without
+        preVerificationGas). This is more than the prefund the EntryPoint
+        charges (get_max_gas_with_pre_verification_gas): after validation,
+        which can use up to verificationGasLimit, EntryPoint v0.6
+        innerHandleOp requires
+        gasleft() >= callGasLimit + verificationGasLimit + 5000
+        and aborts the whole bundle with "AA95 out of gas" otherwise. So
+        verificationGasLimit counts twice even without a paymaster."""
         max_cost = (
-            self.verification_gas_limit +
+            2 * self.verification_gas_limit +
             self.call_gas_limit
         )
         if self.paymaster_address_lowercase is not None:
-            max_cost += 2 * self.verification_gas_limit
+            max_cost += self.verification_gas_limit
 
         return max_cost
 
