@@ -1,0 +1,356 @@
+"""Bundle-tx replacement pricing.
+
+While a bundler EOA's nonce has not advanced, every bundle tx it sends
+competes with the one already pending at that nonce. These pin:
+
+- replacement_fee_floor / replacement_fees: a re-priced tx is never below
+  the pending one, and is a full replacement step (12.5%, at least 1 wei)
+  above it on BOTH the fee cap and the tip whenever it differs
+- send_bundle applies that across rounds, re-broadcasts the identical tx
+  when nothing changed, and bumps when only the bundle content changed
+- giving up on a userop resets the fee multiplier only once the nonce
+  has actually moved on
+
+The scenario is the Sepolia one: base fee rising a few percent per round
+and a 2-3 wei tip, where a plain re-quote is a few percent dearer on the
+fee cap and identical on the tip, and every pool refuses it.
+"""
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+from eth_account.typed_transactions import TypedTransaction
+from hexbytes import HexBytes
+
+import voltaire_bundler.bundle.bundle_manager as bm
+from voltaire_bundler.bundle.bundle_manager import (
+    BundlerManager,
+    SentBundleFees,
+    replacement_fee_floor,
+    replacement_fees,
+)
+
+# Well-known anvil dev account #0; nothing is ever sent with it.
+BUNDLER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+ENTRYPOINT = "0x0000000071727De22E5E9d8BAf0edAc6f37da032"
+
+
+def quoted(gas_price: int, bump_percent: int = 100) -> int:
+    """The fee cap send_bundle derives from a node quote: the default
+    110% multiplier times the underpriced-replacement multiplier, with
+    send_bundle's own float arithmetic (so 100,000 gives 110,001)."""
+    return math.ceil(gas_price * (110 / 100) * (bump_percent / 100))
+
+
+def test_floor_is_twelve_and_a_half_percent_rounded_up():
+    assert replacement_fee_floor(1000) == 1125
+    assert replacement_fee_floor(189171) == 212818  # ceil(212817.375)
+    # Clears a strict ">10%" replacement rule, not just ">=10%".
+    for fee in (1, 2, 3, 7, 10, 99, 10**9, 10**18 + 1):
+        assert replacement_fee_floor(fee) * 10 > fee * 11
+
+
+def test_floor_moves_single_digit_tips_by_at_least_one_wei():
+    assert replacement_fee_floor(0) == 1
+    assert replacement_fee_floor(1) == 2
+    assert replacement_fee_floor(3) == 4
+
+
+def test_no_pending_tx_uses_the_quote():
+    assert replacement_fees(None, 7, 1000, 3) == (1000, 3)
+
+
+def test_pending_tx_at_another_nonce_is_ignored():
+    last = SentBundleFees(nonce=6, max_fee_per_gas=5000, max_priority_fee_per_gas=9)
+    assert replacement_fees(last, 7, 1000, 3) == (1000, 3)
+
+
+def test_quote_at_or_below_pending_reuses_pending_fees():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=3)
+    assert replacement_fees(last, 7, 1000, 3) == (1000, 3)
+    # The quote dropped (the log shows 0x6dd29 followed by 0x5cce9):
+    # never sign below what is already pending.
+    assert replacement_fees(last, 7, 800, 2) == (1000, 3)
+
+
+def test_slightly_higher_quote_is_lifted_to_a_full_replacement():
+    # +2.2% on the fee cap, same tip: what every pool refused on Sepolia.
+    last = SentBundleFees(nonce=7, max_fee_per_gas=189171, max_priority_fee_per_gas=3)
+    assert replacement_fees(last, 7, 193381, 3) == (212818, 4)
+
+
+def test_higher_tip_alone_also_lifts_the_fee_cap():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=3)
+    assert replacement_fees(last, 7, 1000, 5) == (1125, 5)
+
+
+def test_quote_far_above_pending_is_kept():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=3)
+    assert replacement_fees(last, 7, 5000, 3) == (5000, 4)
+    assert replacement_fees(last, 7, 5000, 50) == (5000, 50)
+
+
+def test_force_bump_lifts_an_unchanged_quote():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=3)
+    assert replacement_fees(last, 7, 900, 3, force_bump=True) == (1125, 4)
+
+
+def test_legacy_mode_has_no_tip_to_bump():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=None)
+    assert replacement_fees(last, 7, 1000, None) == (1000, None)
+    assert replacement_fees(last, 7, 1010, None) == (1125, None)
+
+
+# --- send_bundle across rounds ------------------------------------------
+
+
+class Harness:
+    """A BundlerManager with every network edge of send_bundle stubbed.
+
+    ``gas_price`` / ``tip`` are what the node quotes, ``nonce`` what
+    eth_getTransactionCount returns, ``call_data`` the bundle. Every
+    signed tx handed to the broadcast is decoded into ``sent``.
+    """
+
+    def __init__(self, monkeypatch):
+        self.gas_price = 100_000
+        self.tip = 2
+        self.nonce = 7
+        self.call_data = "0x1234"
+        self.broadcast_result: dict | None = None  # None = accept
+        self.sent: list[dict] = []
+        self.raw: list[str] = []
+
+        manager = BundlerManager.__new__(BundlerManager)
+        manager.chain_id = 11155111
+        manager.is_legacy_mode = False
+        manager.conditional_rpc = None
+        manager.flashbots_protect_node_urls = None
+        manager.ethereum_node_urls = ["http://node"]
+        manager.bundle_node_urls = ["http://node"]
+        manager.max_fee_per_gas_percentage_multiplier = 110
+        manager.max_priority_fee_per_gas_percentage_multiplier = 110
+        manager.gas_price_percentage_multiplier = {}
+        manager.last_sent_bundle_fees = {}
+        manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
+        manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
+        manager.create_bundle_calldata_and_estimate_gas = self._calldata
+        manager.bundle_transaction_gas = lambda gas: gas
+        manager.broadcast_raw_transaction = self._broadcast
+        manager.update_monitor_status_transation_hash = lambda *_a: None
+        monkeypatch.setattr(bm, "send_rpc_request_to_eth_client", self._rpc)
+        monkeypatch.setattr(
+            BundlerManager, "update_included_status",
+            staticmethod(lambda *_a: None),
+        )
+        self.manager = manager
+        self.mempool = SimpleNamespace(entrypoint=ENTRYPOINT)
+        self.ops = [SimpleNamespace(
+            sender_address="0x" + "aa" * 20,
+            factory_address_lowercase=None,
+            paymaster_address_lowercase=None,
+        )]
+
+    async def _snapshot(self):
+        return SimpleNamespace(
+            max_fee_per_gas=self.gas_price,
+            max_priority_fee_per_gas=self.tip,
+        )
+
+    async def _calldata(self, *_a):
+        return self.call_data, 500_000, None, []
+
+    async def _rpc(self, _nodes, method, *_a, **_k):
+        assert method == "eth_getTransactionCount"
+        return {"result": hex(self.nonce)}
+
+    async def _broadcast(self, raw_transaction):
+        tx = TypedTransaction.from_bytes(HexBytes(raw_transaction)).as_dict()
+        self.raw.append(raw_transaction)
+        self.sent.append({
+            "nonce": tx["nonce"],
+            "fee": tx["maxFeePerGas"],
+            "tip": tx["maxPriorityFeePerGas"],
+        })
+        if self.broadcast_result is not None:
+            result, self.broadcast_result = self.broadcast_result, None
+            return result
+        return {"result": "0x" + "11" * 32}
+
+    async def send(self):
+        await self.manager.send_bundle(self.ops, self.mempool, 0)
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    return Harness(monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_first_send_uses_the_quote(harness):
+    await harness.send()
+    assert harness.sent == [{"nonce": 7, "fee": quoted(100_000), "tip": 3}]
+
+
+@pytest.mark.asyncio
+async def test_rising_base_fee_resend_is_a_valid_replacement(harness):
+    await harness.send()
+    harness.gas_price = 103_000  # +3%: the quote alone is below the 10% rule
+    await harness.send()
+
+    first, second = harness.sent
+    assert quoted(103_000) * 10 < first["fee"] * 11
+    assert second["fee"] == replacement_fee_floor(first["fee"])
+    assert second["tip"] == 4
+    assert second["fee"] * 10 > first["fee"] * 11
+    assert second["tip"] * 10 > first["tip"] * 11
+
+
+@pytest.mark.asyncio
+async def test_every_round_of_a_slow_climb_outbids_the_previous_one(harness):
+    await harness.send()
+    for _ in range(6):
+        harness.gas_price = int(harness.gas_price * 1.04)
+        await harness.send()
+
+    # Each round either re-broadcasts the pending tx untouched (the
+    # quote has not caught up with it yet) or outbids it by a full
+    # replacement step on both components. Never anything in between.
+    replaced = 0
+    pairs = zip(harness.sent, harness.sent[1:], harness.raw, harness.raw[1:])
+    for prev, cur, prev_raw, cur_raw in pairs:
+        if cur_raw == prev_raw:
+            continue
+        replaced += 1
+        assert cur["fee"] * 10 > prev["fee"] * 11
+        assert cur["tip"] * 10 > prev["tip"] * 11
+    assert replaced >= 2
+    # And the cap ends up above the final quote, i.e. it tracked the market.
+    assert harness.sent[-1]["fee"] >= quoted(harness.gas_price)
+
+
+@pytest.mark.asyncio
+async def test_unchanged_quote_rebroadcasts_the_identical_tx(harness):
+    await harness.send()
+    await harness.send()
+    harness.gas_price = 90_000  # quote dropped: still the same tx
+    await harness.send()
+
+    assert harness.raw[0] == harness.raw[1] == harness.raw[2]
+
+
+@pytest.mark.asyncio
+async def test_changed_bundle_at_same_quote_is_bumped(harness):
+    # The next userop's bundle after giving up on the previous one: same
+    # nonce, same quote, different calldata. It must outbid the tx that
+    # is still pending, not match it.
+    await harness.send()
+    harness.call_data = "0x5678"
+    await harness.send()
+
+    first, second = harness.sent
+    assert harness.raw[0] != harness.raw[1]
+    assert second == {
+        "nonce": 7, "fee": replacement_fee_floor(quoted(100_000)), "tip": 4}
+
+
+@pytest.mark.asyncio
+async def test_new_nonce_starts_from_the_quote_again(harness):
+    await harness.send()
+    harness.gas_price = 103_000
+    await harness.send()
+    harness.nonce = 8  # the bundle landed
+    await harness.send()
+
+    assert harness.sent[2] == {"nonce": 8, "fee": quoted(103_000), "tip": 3}
+
+
+@pytest.mark.asyncio
+async def test_refused_send_is_not_recorded_as_pending(harness):
+    harness.broadcast_result = {"error": {"code": -32000, "message": "invalid sender"}}
+    await harness.send()
+    assert harness.manager.last_sent_bundle_fees == {}
+
+    harness.gas_price = 101_000
+    await harness.send()
+    # Nothing is pending, so the plain quote is used.
+    assert harness.sent[1] == {"nonce": 7, "fee": quoted(101_000), "tip": 3}
+
+
+@pytest.mark.asyncio
+async def test_stuck_error_bumps_and_resends_as_a_replacement(harness):
+    await harness.send()
+    harness.broadcast_result = {
+        "error": {"code": -32000, "message": "already known"}}
+    await harness.send()  # identical tx refused -> +30% -> recursive send
+
+    assert harness.manager.gas_price_percentage_multiplier[BUNDLER] == 130
+    first, refused, resent = harness.sent
+    assert refused == first
+    assert resent["fee"] == quoted(100_000, 130)
+    assert resent["tip"] == 4        # ceil(2 * 1.1 * 1.3) is still 3
+    assert resent["tip"] * 10 > first["tip"] * 11
+
+
+# --- multiplier reset on give-up ----------------------------------------
+
+
+def make_reset_manager(monkeypatch, nonce_result):
+    manager = BundlerManager.__new__(BundlerManager)
+    manager.ethereum_node_urls = ["http://node"]
+    manager.gas_price_percentage_multiplier = {}
+    manager.last_sent_bundle_fees = {}
+    calls = []
+
+    async def rpc(_nodes, method, params=None, *_a, **_k):
+        calls.append((method, params))
+        if isinstance(nonce_result, Exception):
+            raise nonce_result
+        return {"result": nonce_result}
+
+    monkeypatch.setattr(bm, "send_rpc_request_to_eth_client", rpc)
+    return manager, calls
+
+
+@pytest.mark.asyncio
+async def test_give_up_resets_when_nothing_was_ever_sent(monkeypatch):
+    manager, calls = make_reset_manager(monkeypatch, "0x7")
+    assert await manager._should_reset_multiplier_on_give_up(BUNDLER)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_give_up_keeps_multiplier_while_nonce_is_unchanged(monkeypatch):
+    manager, calls = make_reset_manager(monkeypatch, "0x7")
+    manager.last_sent_bundle_fees[BUNDLER] = SentBundleFees(7, 1000, 3)
+    manager.gas_price_percentage_multiplier[BUNDLER] = 190
+    assert not await manager._should_reset_multiplier_on_give_up(BUNDLER)
+    assert calls == [("eth_getTransactionCount", [BUNDLER, "latest"])]
+
+
+@pytest.mark.asyncio
+async def test_give_up_resets_once_nonce_advanced(monkeypatch):
+    manager, _ = make_reset_manager(monkeypatch, "0x8")
+    manager.last_sent_bundle_fees[BUNDLER] = SentBundleFees(7, 1000, 3)
+    assert await manager._should_reset_multiplier_on_give_up(BUNDLER)
+
+
+@pytest.mark.asyncio
+async def test_give_up_keeps_multiplier_when_nonce_is_unreadable(monkeypatch):
+    manager, _ = make_reset_manager(monkeypatch, ConnectionError("refused"))
+    manager.last_sent_bundle_fees[BUNDLER] = SentBundleFees(7, 1000, 3)
+    assert not await manager._should_reset_multiplier_on_give_up(BUNDLER)
+
+
+@pytest.mark.asyncio
+async def test_give_up_resets_a_multiplier_past_the_cap(monkeypatch):
+    # Above 600% send_bundle no longer climbs; a nonce that never moves
+    # must not pin the multiplier there.
+    manager, calls = make_reset_manager(monkeypatch, "0x7")
+    manager.last_sent_bundle_fees[BUNDLER] = SentBundleFees(7, 1000, 3)
+    manager.gas_price_percentage_multiplier[BUNDLER] = 630
+    assert await manager._should_reset_multiplier_on_give_up(BUNDLER)
+    assert calls == []

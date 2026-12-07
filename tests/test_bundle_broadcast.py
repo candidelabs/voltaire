@@ -15,10 +15,14 @@ send_bundle. These pin the precedence rules:
   fallback instead of being handed to send_bundle as a hard failure
 - with no usable answer from any node, fall back to the retrying call
 - a single configured node never fans out
+- a hash from a node that already accepted the same tx on an earlier
+  round is not a fresh accept: it counts as "stuck", so a proxy that
+  answers every send with a hash cannot starve the fee bump
 """
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 
 import pytest
 
@@ -44,6 +48,7 @@ def make_manager(nodes: list[str]) -> BundlerManager:
     manager = BundlerManager.__new__(BundlerManager)
     manager.bundle_node_urls = nodes
     manager._broadcast_tasks = set()
+    manager._accepted_broadcasts = OrderedDict()
     return manager
 
 
@@ -397,3 +402,124 @@ async def test_straggler_is_dropped_from_supervision_when_it_finishes(no_retry, 
     await asyncio.gather(*manager._broadcast_tasks)
     await asyncio.sleep(0)
     assert manager._broadcast_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_repeat_accept_from_same_node_counts_as_stuck(no_retry, retry):
+    # The Sepolia case: node b is a proxy that returns the hash for every
+    # send, node a is a real pool that keeps refusing the tx. Round 1 is
+    # a genuine first accept; round 2 of the SAME tx must surface as
+    # stuck so send_bundle's fee bump fires.
+    no_retry({
+        "http://a": {"error": UNDERPRICED},
+        "http://b": {"result": TX_HASH},
+    })
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+
+    first = await manager.broadcast_raw_transaction(RAW_TX)
+    second = await manager.broadcast_raw_transaction(RAW_TX)
+
+    assert first == {"result": TX_HASH}
+    assert second == {"error": UNDERPRICED}
+    assert _is_tx_pool_stuck_error(second["error"])
+
+
+@pytest.mark.asyncio
+async def test_only_repeat_accepts_surface_a_stuck_error(no_retry, retry):
+    no_retry({
+        "http://a": ConnectionError("refused"),
+        "http://b": {"result": TX_HASH},
+    })
+    single = retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+
+    await manager.broadcast_raw_transaction(RAW_TX)
+    second = await manager.broadcast_raw_transaction(RAW_TX)
+
+    assert second == {"error": bm.REPEAT_ACCEPT_ERROR}
+    assert _is_tx_pool_stuck_error(second["error"])
+    assert single.calls == []
+
+
+@pytest.mark.asyncio
+async def test_first_accept_on_another_node_is_still_fresh(no_retry, retry):
+    # Propagation case across rounds: b took the tx in round 1; in round
+    # 2 node a takes it for the first time. That is real progress.
+    fake = no_retry({
+        "http://a": ConnectionError("refused"),
+        "http://b": {"result": TX_HASH},
+    })
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+
+    await manager.broadcast_raw_transaction(RAW_TX)
+    fake.by_url["http://a"] = {"result": TX_HASH}
+    second = await manager.broadcast_raw_transaction(RAW_TX)
+
+    assert second == {"result": TX_HASH}
+    await drain(manager)
+
+
+@pytest.mark.asyncio
+async def test_repeat_accept_is_per_tx(no_retry, retry):
+    # A different signed tx (a replacement) accepted by the same node is
+    # a first accept again.
+    no_retry({
+        "http://a": {"error": UNDERPRICED},
+        "http://b": {"result": TX_HASH},
+    })
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+
+    await manager.broadcast_raw_transaction(RAW_TX)
+    other = await manager.broadcast_raw_transaction("0xfeedface")
+
+    assert other == {"result": TX_HASH}
+
+
+@pytest.mark.asyncio
+async def test_late_accept_is_remembered_for_the_next_round(no_retry, retry, monkeypatch):
+    # Node a answers after the broadcast already returned on b's accept.
+    # Its accept must still be on record, or its repeat accept next round
+    # would be mistaken for a fresh one.
+    release = asyncio.Event()
+
+    async def fake(url, method, params=None):
+        if url == "http://a":
+            await release.wait()
+        return {"result": TX_HASH}
+
+    monkeypatch.setattr(bm, "send_rpc_request_to_eth_client_no_retry", fake)
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+
+    first = await manager.broadcast_raw_transaction(RAW_TX)
+    assert first == {"result": TX_HASH}
+    release.set()
+    await asyncio.gather(*manager._broadcast_tasks)
+    await asyncio.sleep(0)
+
+    second = await manager.broadcast_raw_transaction(RAW_TX)
+    assert second == {"error": bm.REPEAT_ACCEPT_ERROR}
+
+
+@pytest.mark.asyncio
+async def test_single_node_repeat_accept_counts_as_stuck(no_retry, retry):
+    no_retry({})
+    retry({"result": TX_HASH})
+    manager = make_manager(["http://a"])
+
+    first = await manager.broadcast_raw_transaction(RAW_TX)
+    second = await manager.broadcast_raw_transaction(RAW_TX)
+
+    assert first == {"result": TX_HASH}
+    assert second == {"error": bm.REPEAT_ACCEPT_ERROR}
+
+
+def test_accepted_broadcasts_map_is_bounded(monkeypatch):
+    monkeypatch.setattr(bm, "ACCEPTED_BROADCASTS_MAX_ENTRIES", 2)
+    manager = make_manager(["http://a"])
+    for tx_id in ("t1", "t2", "t3"):
+        manager._note_broadcast_accepted(tx_id, 0)
+    assert list(manager._accepted_broadcasts) == ["t2", "t3"]
