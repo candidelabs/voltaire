@@ -10,6 +10,9 @@ competes with the one already pending at that nonce. These pin:
   when nothing changed, and bumps when only the bundle content changed
 - giving up on a userop resets the fee multiplier only once the nonce
   has actually moved on
+- --bundle_tip_cap_multiplier bounds the tip: neither the replacement
+  steps nor the 30%-per-retry multiplier take it past N times the normal
+  tip, and it never drops below the pending one
 
 The scenario is the Sepolia one: base fee rising a few percent per round
 and a 2-3 wei tip, where a plain re-quote is a few percent dearer on the
@@ -28,6 +31,7 @@ import voltaire_bundler.bundle.bundle_manager as bm
 from voltaire_bundler.bundle.bundle_manager import (
     BundlerManager,
     SentBundleFees,
+    bundle_tip_cap,
     replacement_fee_floor,
     replacement_fees,
 )
@@ -104,6 +108,52 @@ def test_legacy_mode_has_no_tip_to_bump():
     assert replacement_fees(last, 7, 1010, None) == (1125, None)
 
 
+# --- tip ceiling ----------------------------------------------------------
+
+
+def test_tip_cap_is_a_multiple_of_the_normal_tip():
+    assert bundle_tip_cap(2, 110, 5) == 15           # ceil(2.2) = 3, times 5
+    assert bundle_tip_cap(10**9, 110, 5) == 5_500_000_000
+    assert bundle_tip_cap(10**9, 100, 5) == 5 * 10**9
+    assert bundle_tip_cap(0, 110, 5) == 5            # normal tip is at least 1
+    assert bundle_tip_cap(2, 110, 0) is None         # 0 disables the ceiling
+
+
+def test_cap_stops_the_replacement_bump():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=14)
+    # Uncapped the bump would give 16.
+    assert replacement_fees(last, 7, 1200, 3) == (1200, 16)
+    assert replacement_fees(last, 7, 1200, 3, max_tip=15) == (1200, 15)
+
+
+def test_at_the_cap_a_replacement_keeps_the_pending_tip():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=15)
+    # The fee cap still moves a full step; only the tip is held.
+    assert replacement_fees(last, 7, 1010, 3, max_tip=15) == (1125, 15)
+    assert replacement_fees(
+        last, 7, 1000, 3, force_bump=True, max_tip=15) == (1125, 15)
+
+
+def test_cap_never_pushes_the_tip_below_the_pending_one():
+    # The quote fell after the tip had climbed: the ceiling is now under
+    # the pending tip. A lower tip would be refused by every pool.
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=15)
+    assert replacement_fees(last, 7, 1000, 2, max_tip=10) == (1000, 15)
+    assert replacement_fees(last, 7, 1200, 2, max_tip=10) == (1200, 15)
+
+
+def test_cap_applies_to_a_first_send_too():
+    # Reached via the 30%-per-retry multiplier, not via a replacement.
+    assert replacement_fees(None, 7, 1000, 19, max_tip=15) == (1000, 15)
+    last = SentBundleFees(nonce=6, max_fee_per_gas=1, max_priority_fee_per_gas=1)
+    assert replacement_fees(last, 7, 1000, 19, max_tip=15) == (1000, 15)
+
+
+def test_cap_leaves_legacy_mode_alone():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=None)
+    assert replacement_fees(last, 7, 1010, None, max_tip=15) == (1125, None)
+
+
 # --- send_bundle across rounds ------------------------------------------
 
 
@@ -135,6 +185,7 @@ class Harness:
         manager.max_priority_fee_per_gas_percentage_multiplier = 110
         manager.gas_price_percentage_multiplier = {}
         manager.last_sent_bundle_fees = {}
+        manager.bundle_tip_cap_multiplier = 5
         manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
         manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
         manager.create_bundle_calldata_and_estimate_gas = self._calldata
@@ -293,6 +344,55 @@ async def test_stuck_error_bumps_and_resends_as_a_replacement(harness):
     assert resent["fee"] == quoted(100_000, 130)
     assert resent["tip"] == 4        # ceil(2 * 1.1 * 1.3) is still 3
     assert resent["tip"] * 10 > first["tip"] * 11
+
+
+@pytest.mark.asyncio
+async def test_tip_stops_at_five_times_normal_over_a_long_jam(harness):
+    # Quote tip 2 wei -> normal tip 3 -> ceiling 15. Force a replacement
+    # every round by changing the bundle.
+    for i in range(30):
+        harness.call_data = "0x" + f"{i:04x}"
+        await harness.send()
+
+    tips = [tx["tip"] for tx in harness.sent]
+    fees = [tx["fee"] for tx in harness.sent]
+    assert tips[0] == 3
+    assert max(tips) == tips[-1] == 15
+    assert tips == sorted(tips)
+    # The fee cap is not limited: every replacement still outbids on it.
+    assert all(b * 10 > a * 11 for a, b in zip(fees, fees[1:]))
+
+
+@pytest.mark.asyncio
+async def test_tip_ceiling_follows_a_rising_quote(harness):
+    for i in range(30):
+        harness.call_data = "0x" + f"{i:04x}"
+        await harness.send()
+    assert harness.sent[-1]["tip"] == 15
+
+    harness.tip = 10  # market tip rose: normal 11, ceiling 55
+    harness.call_data = "0xffff"
+    await harness.send()
+    assert harness.sent[-1]["tip"] == 17  # one more 12.5% step, as usual
+
+
+@pytest.mark.asyncio
+async def test_tip_ceiling_can_be_disabled(harness):
+    harness.manager.bundle_tip_cap_multiplier = 0
+    for i in range(30):
+        harness.call_data = "0x" + f"{i:04x}"
+        await harness.send()
+    assert harness.sent[-1]["tip"] > 15
+
+
+@pytest.mark.asyncio
+async def test_tip_ceiling_bounds_the_underpriced_multiplier(harness):
+    # At 600% the multiplier alone would send ceil(2 * 1.1 * 6) = 14 wei,
+    # and at higher quotes well past 5x; the ceiling holds it at 5x normal.
+    harness.tip = 1_000
+    harness.manager.gas_price_percentage_multiplier[BUNDLER] = 600
+    await harness.send()
+    assert harness.sent[0]["tip"] == bundle_tip_cap(1_000, 110, 5) == 5_500
 
 
 # --- multiplier reset on give-up ----------------------------------------

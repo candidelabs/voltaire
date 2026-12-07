@@ -141,6 +141,7 @@ def replacement_fees(
     max_fee_per_gas: int,
     max_priority_fee_per_gas: int | None,
     force_bump: bool = False,
+    max_tip: int | None = None,
 ) -> tuple[int, int | None]:
     """Fees to sign a bundle tx with, given the freshly quoted fees and
     the last tx sent from the same EOA.
@@ -155,14 +156,33 @@ def replacement_fees(
       new one whatever the quote says): raise BOTH the fee cap and the
       tip to at least ``replacement_fee_floor`` of the pending values, so
       the tx is a valid replacement on every node.
+
+    ``max_tip`` (see ``bundle_tip_cap``) is a ceiling on the tip, applied
+    last in every case. The tip is real cost, unlike fee-cap headroom, so
+    this is what bounds how much a long run of replacements can add. It
+    never pushes the tip below the pending one — a lower tip is refused
+    by every pool — so at the ceiling a replacement carries the pending
+    tip unchanged: pools that require a tip bump refuse it, and the
+    bundle waits for the pending tx or for the quote to rise. The fee cap
+    is not limited.
     """
     if last is None or last.nonce != nonce:
-        return max_fee_per_gas, max_priority_fee_per_gas
+        tip = max_priority_fee_per_gas
+        if tip is not None and max_tip is not None:
+            tip = min(tip, max_tip)
+        return max_fee_per_gas, tip
 
     fee = max(max_fee_per_gas, last.max_fee_per_gas)
     tip = max_priority_fee_per_gas
     if tip is not None and last.max_priority_fee_per_gas is not None:
+        if max_tip is not None:
+            # Fold the "never below pending" rule into the ceiling once,
+            # so every min() below respects it.
+            max_tip = max(max_tip, last.max_priority_fee_per_gas)
+            tip = min(tip, max_tip)
         tip = max(tip, last.max_priority_fee_per_gas)
+    elif tip is not None and max_tip is not None:
+        tip = min(tip, max_tip)
 
     unchanged = (
         fee == last.max_fee_per_gas and tip == last.max_priority_fee_per_gas
@@ -173,7 +193,32 @@ def replacement_fees(
     fee = max(fee, replacement_fee_floor(last.max_fee_per_gas))
     if tip is not None and last.max_priority_fee_per_gas is not None:
         tip = max(tip, replacement_fee_floor(last.max_priority_fee_per_gas))
+        if max_tip is not None:
+            tip = min(tip, max_tip)
     return fee, tip
+
+
+def bundle_tip_cap(
+    quoted_tip: int,
+    max_priority_fee_per_gas_percentage_multiplier: int,
+    cap_multiplier: int,
+) -> int | None:
+    """Ceiling for a bundle tx's maxPriorityFeePerGas: ``cap_multiplier``
+    times the tip the bundler sends at normal price, i.e. the node's
+    quote times the operator's priority-fee multiplier, before any
+    underpriced-replacement climb. None when ``cap_multiplier`` is 0
+    (ceiling disabled).
+
+    Measured against the current quote on purpose: if the market tip
+    itself rises the ceiling rises with it, so the cap limits what the
+    bundler adds on top of the market, not its ability to follow it.
+    """
+    if cap_multiplier <= 0:
+        return None
+    normal_tip = max(1, math.ceil(
+        quoted_tip * (max_priority_fee_per_gas_percentage_multiplier / 100)
+    ))
+    return normal_tip * cap_multiplier
 
 
 def _is_tx_pool_stuck_error(error: object) -> bool:
@@ -296,6 +341,7 @@ class BundlerManager:
         max_priority_fee_per_gas_percentage_multiplier: int,
         bundle_gas_estimation_multiplier: float,
         gas_price_cache: GasPriceCache,
+        bundle_tip_cap_multiplier: int = 5,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -353,6 +399,9 @@ class BundlerManager:
         self.bundle_gas_estimation_multiplier = bundle_gas_estimation_multiplier
         self.entrypoint_v9_reentrant = load_bytecode("EntryPointV9Reentrant.json")
         self.gas_price_cache = gas_price_cache
+        # Ceiling on a bundle tx's tip, as a multiple of the tip sent at
+        # normal price; 0 = no ceiling. See bundle_tip_cap.
+        self.bundle_tip_cap_multiplier = bundle_tip_cap_multiplier
 
     async def send_next_bundle(self) -> None:
         await self.update_send_queue_and_monitor_queue()
@@ -764,11 +813,24 @@ class BundlerManager:
         if last_sent is not None and last_sent.nonce != nonce_dec:
             last_sent = None  # nonce moved on; nothing left to outbid
 
+        # Ceiling on the tip (--bundle_tip_cap_multiplier). It bounds the
+        # replacement steps below AND the 30%-per-retry multiplier above,
+        # so neither can take the tip past N times the normal one.
+        max_tip: int | None = None
+        if block_max_priority_fee_per_gas_dec_mod is not None:
+            assert gas_price_snapshot.max_priority_fee_per_gas is not None
+            max_tip = bundle_tip_cap(
+                gas_price_snapshot.max_priority_fee_per_gas,
+                self.max_priority_fee_per_gas_percentage_multiplier,
+                self.bundle_tip_cap_multiplier,
+            )
+
         sent_max_fee_per_gas, sent_max_priority_fee_per_gas = replacement_fees(
             last_sent,
             nonce_dec,
             block_max_fee_per_gas_dec_mod,
             block_max_priority_fee_per_gas_dec_mod,
+            max_tip=max_tip,
         )
         (
             raw_transaction,
@@ -792,6 +854,7 @@ class BundlerManager:
                     block_max_fee_per_gas_dec_mod,
                     block_max_priority_fee_per_gas_dec_mod,
                     force_bump=True,
+                    max_tip=max_tip,
                 )
             )
             (
