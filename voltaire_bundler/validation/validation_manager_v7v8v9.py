@@ -196,8 +196,14 @@ class ValidationManagerV7V8V9(ValidationManager):
                 debug_data,
             )
 
+        # preOpGas covers the account's and the paymaster's validation, and
+        # each runs under its own limit, so the margin is taken against both.
         verification_cost = return_info.pre_op_gas - user_operation.pre_verification_gas
-        extra_gas = user_operation.verification_gas_limit - verification_cost
+        verification_gas_limit = (
+            user_operation.verification_gas_limit
+            + (user_operation.paymaster_verification_gas_limit or 0)
+        )
+        extra_gas = verification_gas_limit - verification_cost
 
         if extra_gas < 2000:
             raise ValidationException(
