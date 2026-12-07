@@ -115,6 +115,7 @@ class InitData:
     # Per-class EIP-7702 authorization gas table, measured at startup
     # (soft-fails to 25k per class); None unless --eip7702 is set.
     eip7702_auth_gas: Eip7702AuthGas | None = None
+    bundle_tip_cap_multiplier: int = 5
 
 
 def address(ep: str):
@@ -464,6 +465,25 @@ def initialize_argument_parser() -> ArgumentParser:
         nargs="?",
         const=110,
         default=_get_env_or_default("VOLTAIRE_MAX_PRIORITY_FEE_PER_GAS_PERCENTAGE_MULTIPLIER", 110, unsigned_int),
+    )
+
+    parser.add_argument(
+        "--bundle_tip_cap_multiplier",
+        type=unsigned_int,
+        help=(
+            "ceiling on the bundle transaction's maxPriorityFeePerGas, as a "
+            "multiple of the tip the bundler sends at normal price "
+            "[node tip * max_priority_fee_per_gas_percentage_multiplier /100]. "
+            "Replacing a stuck bundle transaction raises its tip by 12.5%% "
+            "each time; this bounds how far that can go. Once the ceiling "
+            "is reached a replacement keeps its tip, so nodes that require "
+            "a tip bump refuse it until the pending transaction lands or "
+            "the node's tip quote rises. 0 disables the ceiling, "
+            "defaults to 5"
+        ),
+        nargs="?",
+        const=5,
+        default=_get_env_or_default("VOLTAIRE_BUNDLE_TIP_CAP_MULTIPLIER", 5, unsigned_int),
     )
 
     parser.add_argument(
@@ -1354,6 +1374,7 @@ async def get_init_data(args: Namespace) -> InitData:
         args.logs_fallback_recent_window,
         gas_price_cache,
         eip7702_auth_gas=eip7702_auth_gas,
+        bundle_tip_cap_multiplier=args.bundle_tip_cap_multiplier,
     )
 
     if args.verbose:

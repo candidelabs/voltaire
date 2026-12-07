@@ -1,7 +1,9 @@
 import asyncio
 import copy
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 import logging
 import math
 from typing import cast
@@ -73,6 +75,150 @@ TX_POOL_STUCK_MESSAGES = (
 # node that doesn't answer in this window is treated as unreachable for
 # this round only.
 BROADCAST_NODE_TIMEOUT_S = 10.0
+
+
+# Minimum step between two different bundle txs at the same bundler nonce,
+# in permille. Geth, Erigon, Nethermind and Besu ask for a 10% bump on the
+# fee cap AND on the tip before a pool lets one tx displace another, and
+# some clients (reth) want strictly more than 10%. 12.5% clears all of
+# them and matches the largest move the EIP-1559 base fee makes per block.
+REPLACEMENT_FEE_BUMP_PERMILLE = 1125
+
+# How many distinct signed bundle txs broadcast_raw_transaction remembers
+# "node N already accepted this" for. Only the last few txs per bundler
+# EOA are ever re-sent, so a small bound is plenty; it just stops the map
+# growing for the life of the process.
+ACCEPTED_BROADCASTS_MAX_ENTRIES = 256
+
+# Synthesized error handed to send_bundle when the only nodes that
+# "accepted" a tx are ones that had already accepted that exact tx on an
+# earlier round. Worded as Geth's ErrAlreadyKnown so it lands in the
+# stuck / fee-bump branch like any other "the pool already has this".
+REPEAT_ACCEPT_ERROR = {
+    "code": -32000,
+    "message": "already known (re-accepted by a node that took it before)",
+}
+
+
+def replacement_fee_floor(previous_fee: int) -> int:
+    """Lowest fee that every client's tx pool accepts as a replacement
+    for a tx that paid ``previous_fee``: 12.5% more, rounded up, and at
+    least 1 wei more. The +1 matters at single-digit-wei tips (Sepolia
+    quotes 2-3 wei), where a percentage bump alone rounds to nothing."""
+    return max(
+        (previous_fee * REPLACEMENT_FEE_BUMP_PERMILLE + 999) // 1000,
+        previous_fee + 1,
+    )
+
+
+@dataclass
+class SentBundleFees:
+    """Fees of the last bundle tx a bundler EOA got into a pool, and the
+    nonce it used. While the EOA's nonce is unchanged, every further send
+    is a replacement of that tx and is priced off these values instead of
+    off the node's current quote alone (see ``replacement_fees``)."""
+    nonce: int
+    max_fee_per_gas: int
+    # None in legacy mode and on HyperEVM, where no tip is set.
+    max_priority_fee_per_gas: int | None
+    # Ids (see ``_raw_tx_id``) of every tx broadcast at this nonce with
+    # exactly these fees. Membership means "this is the tx already in
+    # the pools", i.e. the send is a plain re-broadcast and not a
+    # replacement.
+    tx_ids: set[str] = field(default_factory=set)
+
+
+def _raw_tx_id(raw_transaction: str) -> str:
+    """Stable local id for a signed tx. Not the chain's tx hash — only
+    used to recognise "this exact signed tx was sent before", which works
+    because signing is deterministic (RFC 6979)."""
+    return hashlib.sha256(raw_transaction.lower().encode()).hexdigest()
+
+
+def replacement_fees(
+    last: SentBundleFees | None,
+    nonce: int,
+    max_fee_per_gas: int,
+    max_priority_fee_per_gas: int | None,
+    force_bump: bool = False,
+    max_tip: int | None = None,
+) -> tuple[int, int | None]:
+    """Fees to sign a bundle tx with, given the freshly quoted fees and
+    the last tx sent from the same EOA.
+
+    - no earlier tx at this nonce: the fresh quote, unchanged.
+    - the quote does not exceed what is already pending: the pending
+      fees again. Never go below them: a lower-priced tx at the same
+      nonce is rejected by every pool, and signing the same fees over the
+      same bundle reproduces the pending tx byte for byte.
+    - the quote exceeds the pending fees on either component, or
+      ``force_bump`` is set (the bundle itself changed, so the tx is a
+      new one whatever the quote says): raise BOTH the fee cap and the
+      tip to at least ``replacement_fee_floor`` of the pending values, so
+      the tx is a valid replacement on every node.
+
+    ``max_tip`` (see ``bundle_tip_cap``) is a ceiling on the tip, applied
+    last in every case. The tip is real cost, unlike fee-cap headroom, so
+    this is what bounds how much a long run of replacements can add. It
+    never pushes the tip below the pending one — a lower tip is refused
+    by every pool — so at the ceiling a replacement carries the pending
+    tip unchanged: pools that require a tip bump refuse it, and the
+    bundle waits for the pending tx or for the quote to rise. The fee cap
+    is not limited.
+    """
+    if last is None or last.nonce != nonce:
+        tip = max_priority_fee_per_gas
+        if tip is not None and max_tip is not None:
+            tip = min(tip, max_tip)
+        return max_fee_per_gas, tip
+
+    fee = max(max_fee_per_gas, last.max_fee_per_gas)
+    tip = max_priority_fee_per_gas
+    if tip is not None and last.max_priority_fee_per_gas is not None:
+        if max_tip is not None:
+            # Fold the "never below pending" rule into the ceiling once,
+            # so every min() below respects it.
+            max_tip = max(max_tip, last.max_priority_fee_per_gas)
+            tip = min(tip, max_tip)
+        tip = max(tip, last.max_priority_fee_per_gas)
+    elif tip is not None and max_tip is not None:
+        tip = min(tip, max_tip)
+
+    unchanged = (
+        fee == last.max_fee_per_gas and tip == last.max_priority_fee_per_gas
+    )
+    if unchanged and not force_bump:
+        return fee, tip
+
+    fee = max(fee, replacement_fee_floor(last.max_fee_per_gas))
+    if tip is not None and last.max_priority_fee_per_gas is not None:
+        tip = max(tip, replacement_fee_floor(last.max_priority_fee_per_gas))
+        if max_tip is not None:
+            tip = min(tip, max_tip)
+    return fee, tip
+
+
+def bundle_tip_cap(
+    quoted_tip: int,
+    max_priority_fee_per_gas_percentage_multiplier: int,
+    cap_multiplier: int,
+) -> int | None:
+    """Ceiling for a bundle tx's maxPriorityFeePerGas: ``cap_multiplier``
+    times the tip the bundler sends at normal price, i.e. the node's
+    quote times the operator's priority-fee multiplier, before any
+    underpriced-replacement climb. None when ``cap_multiplier`` is 0
+    (ceiling disabled).
+
+    Measured against the current quote on purpose: if the market tip
+    itself rises the ceiling rises with it, so the cap limits what the
+    bundler adds on top of the market, not its ability to follow it.
+    """
+    if cap_multiplier <= 0:
+        return None
+    normal_tip = max(1, math.ceil(
+        quoted_tip * (max_priority_fee_per_gas_percentage_multiplier / 100)
+    ))
+    return normal_tip * cap_multiplier
 
 
 def _is_tx_pool_stuck_error(error: object) -> bool:
@@ -195,6 +341,7 @@ class BundlerManager:
         max_priority_fee_per_gas_percentage_multiplier: int,
         bundle_gas_estimation_multiplier: float,
         gas_price_cache: GasPriceCache,
+        bundle_tip_cap_multiplier: int = 5,
     ):
         self.local_mempool_manager_v6 = local_mempool_manager_v6
         self.local_mempool_manager_v7 = local_mempool_manager_v7
@@ -240,10 +387,21 @@ class BundlerManager:
         # multiplier is bumped; before that, reads fall back to 100 via
         # dict.get(addr, 100).
         self.gas_price_percentage_multiplier = {}
+        # Keyed by bundler EOA: fees and nonce of the last bundle tx that
+        # reached a pool. Outlives the userops it carried on purpose — a
+        # later bundle at the same nonce still has to outbid it.
+        self.last_sent_bundle_fees: dict[Address, SentBundleFees] = {}
+        # sha256(raw tx) -> indexes of the bundle nodes that accepted it.
+        # Lets the fan-out tell a first accept from a repeat one (see
+        # broadcast_raw_transaction). Bounded, oldest entry evicted first.
+        self._accepted_broadcasts: OrderedDict[str, set[int]] = OrderedDict()
         self.user_operations_to_ban = {}
         self.bundle_gas_estimation_multiplier = bundle_gas_estimation_multiplier
         self.entrypoint_v9_reentrant = load_bytecode("EntryPointV9Reentrant.json")
         self.gas_price_cache = gas_price_cache
+        # Ceiling on a bundle tx's tip, as a multiple of the tip sent at
+        # normal price; 0 = no ceiling. See bundle_tip_cap.
+        self.bundle_tip_cap_multiplier = bundle_tip_cap_multiplier
 
     async def send_next_bundle(self) -> None:
         await self.update_send_queue_and_monitor_queue()
@@ -566,9 +724,7 @@ class BundlerManager:
             * (self.max_fee_per_gas_percentage_multiplier / 100)
             * (gas_price_percentage_multiplier / 100)
         )
-        block_max_fee_per_gas_hex = hex(block_max_fee_per_gas_dec_mod)
-
-        block_max_priority_fee_per_gas_hex = "0x0"
+        block_max_priority_fee_per_gas_dec_mod: int | None = None
         # skip eth_maxPriorityFeePerGas in legacy mode and on HyperEVM —
         # the cache also skips fetching it in these cases, so the snapshot
         # value is None.
@@ -590,12 +746,123 @@ class BundlerManager:
             if block_max_priority_fee_per_gas_dec_mod <= 0:
                 block_max_priority_fee_per_gas_dec_mod = 1
 
-            block_max_priority_fee_per_gas_hex = hex(
-                    block_max_priority_fee_per_gas_dec_mod)
+        def sign_bundle_tx(
+            max_fee_per_gas: int, max_priority_fee_per_gas: int | None
+        ) -> tuple[str, str, str]:
+            """Sign the bundle at the given fees. Returns the raw tx and
+            the fee-cap / tip hex strings actually signed."""
+            max_fee_per_gas_hex = hex(max_fee_per_gas)
+            max_priority_fee_per_gas_hex = "0x0"
+            if max_priority_fee_per_gas is not None:
+                # max priority fee per gas can't be higher than max fee per gas
+                max_priority_fee_per_gas_hex = hex(
+                    min(max_priority_fee_per_gas, max_fee_per_gas))
 
-            # max priority fee per gas can't be higher than max fee per gas
-            if block_max_priority_fee_per_gas_dec_mod > block_max_fee_per_gas_dec_mod:
-                block_max_priority_fee_per_gas_hex = block_max_fee_per_gas_hex
+            if len(auth_list) == 0:
+                txnDict = {
+                    "chainId": self.chain_id,
+                    "from": bundler_address,
+                    "to": entrypoint,
+                    "nonce": nonce,
+                    "gas": tx_gas_hex,
+                    "data": call_data,
+                }
+
+                if self.is_legacy_mode:
+                    txnDict.update(
+                        {
+                            "gasPrice": max_fee_per_gas_hex,
+                        }
+                    )
+                else:
+                    txnDict.update(
+                        {
+                            "maxFeePerGas": max_fee_per_gas_hex,
+                            "maxPriorityFeePerGas": max_priority_fee_per_gas_hex,
+                        }
+                    )
+                sign_store_txn = Account.sign_transaction(
+                    txnDict, private_key=bundler_private_key
+                )
+                raw = "0x" + sign_store_txn.raw_transaction.hex()
+            else:
+                raw = create_and_sign_eip7702_raw_transaction(
+                    chain_id_hex=hex(self.chain_id),
+                    nonce_hex=nonce,
+                    max_priority_fee_per_gas_hex=max_priority_fee_per_gas_hex,
+                    max_fee_per_gas_hex=max_fee_per_gas_hex,
+                    gas_limit_hex=tx_gas_hex,
+                    destination=entrypoint,
+                    value_hex="0x",
+                    data=call_data,
+                    authorization_list=auth_list,
+                    eoa_private_key=bundler_private_key
+                )
+            return raw, max_fee_per_gas_hex, max_priority_fee_per_gas_hex
+
+        # While the EOA's nonce has not advanced, this send competes with
+        # the bundle tx already sitting in the pools at that nonce, so it
+        # is priced off that tx and not off the fresh quote alone: never
+        # below it, and a full replacement step above it whenever the tx
+        # differs. Without this a re-send during a rising base fee is a
+        # few percent dearer than the pending tx, every pool refuses it
+        # as an underpriced replacement, and the pending tx — by then
+        # below the base fee — blocks the nonce.
+        nonce_dec = int(nonce, 16)
+        last_sent = self.last_sent_bundle_fees.get(bundler_address)
+        if last_sent is not None and last_sent.nonce != nonce_dec:
+            last_sent = None  # nonce moved on; nothing left to outbid
+
+        # Ceiling on the tip (--bundle_tip_cap_multiplier). It bounds the
+        # replacement steps below AND the 30%-per-retry multiplier above,
+        # so neither can take the tip past N times the normal one.
+        max_tip: int | None = None
+        if block_max_priority_fee_per_gas_dec_mod is not None:
+            assert gas_price_snapshot.max_priority_fee_per_gas is not None
+            max_tip = bundle_tip_cap(
+                gas_price_snapshot.max_priority_fee_per_gas,
+                self.max_priority_fee_per_gas_percentage_multiplier,
+                self.bundle_tip_cap_multiplier,
+            )
+
+        sent_max_fee_per_gas, sent_max_priority_fee_per_gas = replacement_fees(
+            last_sent,
+            nonce_dec,
+            block_max_fee_per_gas_dec_mod,
+            block_max_priority_fee_per_gas_dec_mod,
+            max_tip=max_tip,
+        )
+        (
+            raw_transaction,
+            block_max_fee_per_gas_hex,
+            block_max_priority_fee_per_gas_hex,
+        ) = sign_bundle_tx(sent_max_fee_per_gas, sent_max_priority_fee_per_gas)
+        if (
+            last_sent is not None
+            and sent_max_fee_per_gas == last_sent.max_fee_per_gas
+            and sent_max_priority_fee_per_gas
+            == last_sent.max_priority_fee_per_gas
+            and _raw_tx_id(raw_transaction) not in last_sent.tx_ids
+        ):
+            # Same fees as the pending tx but a different tx: the bundle
+            # itself changed (other userops, other gas limit). That is a
+            # replacement too, so it needs the bump whatever the quote.
+            sent_max_fee_per_gas, sent_max_priority_fee_per_gas = (
+                replacement_fees(
+                    last_sent,
+                    nonce_dec,
+                    block_max_fee_per_gas_dec_mod,
+                    block_max_priority_fee_per_gas_dec_mod,
+                    force_bump=True,
+                    max_tip=max_tip,
+                )
+            )
+            (
+                raw_transaction,
+                block_max_fee_per_gas_hex,
+                block_max_priority_fee_per_gas_hex,
+            ) = sign_bundle_tx(
+                sent_max_fee_per_gas, sent_max_priority_fee_per_gas)
 
         logging.info(
             f"Sending bundle with {num_of_user_operations} user operations, "
@@ -603,47 +870,6 @@ class BundlerManager:
             f"maxFeePerGas: {block_max_fee_per_gas_hex}, "
             f"maxPriorityFeePerGas: {block_max_priority_fee_per_gas_hex}"
         )
-
-        if len(auth_list) == 0:
-            txnDict = {
-                "chainId": self.chain_id,
-                "from": bundler_address,
-                "to": entrypoint,
-                "nonce": nonce,
-                "gas": tx_gas_hex,
-                "data": call_data,
-            }
-
-            if self.is_legacy_mode:
-                txnDict.update(
-                    {
-                        "gasPrice": block_max_fee_per_gas_hex,
-                    }
-                )
-            else:
-                txnDict.update(
-                    {
-                        "maxFeePerGas": block_max_fee_per_gas_hex,
-                        "maxPriorityFeePerGas": block_max_priority_fee_per_gas_hex,
-                    }
-                )
-            sign_store_txn = Account.sign_transaction(
-                txnDict, private_key=bundler_private_key
-            )
-            raw_transaction = "0x" + sign_store_txn.raw_transaction.hex()
-        else:
-            raw_transaction = create_and_sign_eip7702_raw_transaction(
-                chain_id_hex=hex(self.chain_id),
-                nonce_hex=nonce,
-                max_priority_fee_per_gas_hex=block_max_priority_fee_per_gas_hex,
-                max_fee_per_gas_hex=block_max_fee_per_gas_hex,
-                gas_limit_hex=tx_gas_hex,
-                destination=entrypoint,
-                value_hex="0x",
-                data=call_data,
-                authorization_list=auth_list,
-                eoa_private_key=bundler_private_key
-            )
 
         if self.conditional_rpc is not None and merged_storage_map is not None:
             if self.conditional_rpc == ConditionalRpc.eth:
@@ -756,6 +982,28 @@ class BundlerManager:
             transaction_hash = result["result"]
             logging.info(
                 "Bundle was sent with transaction hash : " + transaction_hash)
+            # Remember what is now pending at this nonce so the next send
+            # from this EOA is priced as a replacement of it. Only on a
+            # successful send: a tx every node refused is in no pool, so
+            # there is nothing to outbid. The tip is recorded as signed
+            # (i.e. after the "not above the fee cap" clamp).
+            signed_tip = (
+                None if sent_max_priority_fee_per_gas is None
+                else int(block_max_priority_fee_per_gas_hex, 16)
+            )
+            if (
+                last_sent is not None
+                and last_sent.max_fee_per_gas == sent_max_fee_per_gas
+                and last_sent.max_priority_fee_per_gas == signed_tip
+            ):
+                last_sent.tx_ids.add(_raw_tx_id(raw_transaction))
+            else:
+                self.last_sent_bundle_fees[bundler_address] = SentBundleFees(
+                    nonce=nonce_dec,
+                    max_fee_per_gas=sent_max_fee_per_gas,
+                    max_priority_fee_per_gas=signed_tip,
+                    tx_ids={_raw_tx_id(raw_transaction)},
+                )
             # NOTE: do not reset gas_price_percentage_multiplier here.
             # eth_sendRawTransaction returning a hash only means the node
             # accepted the tx into its mempool — the previous bundle from
@@ -791,13 +1039,21 @@ class BundlerManager:
         gets its attempt and its answer is logged when it lands.
         Precedence once every node has answered:
 
-        1. any node returned a hash → ``{"result": hash}``. The tx is in
-           at least one pool that didn't already have it, so even if the
-           primary said "already known" this round was a propagation
-           problem, not a pricing one — no fee bump.
-        2. no hash, at least one node answered with a tx-pool "stuck"
-           error → that error. Every reachable node already holds a tx at
-           this nonce; this is the signal send_bundle bumps on.
+        1. any node returned a hash for the FIRST time for this tx →
+           ``{"result": hash}``. The tx is in at least one pool that
+           didn't already have it, so even if the primary said "already
+           known" this round was a propagation problem, not a pricing
+           one — no fee bump.
+        2. no first-time hash, and at least one node either answered with
+           a tx-pool "stuck" error or returned a hash for a tx it had
+           already accepted on an earlier round → a stuck error. A pool
+           that holds a tx answers "already known" to a re-send, so a
+           repeat accept comes from a node that answers every send with
+           a hash (an RPC proxy or relay) or one that has since dropped
+           the tx; either way it says nothing about the tx making
+           progress, and letting it count as a fresh accept starves the
+           fee bump for as long as that node is configured. This is the
+           signal send_bundle bumps on.
         3. no hash, no stuck, at least one permanent RPC error → that
            error (invalid sender, oversized data, ...), handled as before.
            A permanent rejection is not outranked by a transient one from
@@ -807,14 +1063,30 @@ class BundlerManager:
            config does today when its node is down or rate limited.
 
         A single configured node skips the fan-out entirely and keeps the
-        retrying call, so that deployment's behaviour is byte-for-byte
-        unchanged.
+        retrying call; the only difference there is the repeat-accept
+        rule above, applied to that one node.
         """
         nodes = self.bundle_node_urls
+        tx_id = _raw_tx_id(raw_transaction)
+
+        def accepted_before(node_index: int) -> bool:
+            return node_index in self._accepted_broadcasts.get(tx_id, ())
+
         if len(nodes) <= 1:
-            return await send_rpc_request_to_eth_client(
+            result = await send_rpc_request_to_eth_client(
                 nodes, "eth_sendRawTransaction", [raw_transaction],
             )
+            if isinstance(result, dict) and isinstance(
+                    result.get("result"), str):
+                if accepted_before(0):
+                    logging.warning(
+                        "bundle tx broadcast: the node returned a hash for "
+                        "a tx it had already accepted; treating it as "
+                        "already known"
+                    )
+                    return {"error": REPEAT_ACCEPT_ERROR}
+                self._note_broadcast_accepted(tx_id, 0)
+            return result
 
         async def send_one(url: str) -> object:
             try:
@@ -833,18 +1105,31 @@ class BundlerManager:
             asyncio.create_task(send_one(url)): idx
             for idx, url in enumerate(nodes)
         }
+        # "repeat" = returned a hash, but had already accepted this exact
+        # tx on an earlier round (see precedence rule 2 in the docstring).
         buckets: dict[str, list[tuple[int, object]]] = {
-            "accepted": [], "stuck": [], "permanent": [],
+            "accepted": [], "repeat": [], "stuck": [], "permanent": [],
             "retryable": [], "unreachable": [],
         }
 
         def fmt(kind: str) -> str:
             return ",".join(str(idx + 1) for idx, _ in buckets[kind]) or "-"
 
+        def fmt_stuck() -> str:
+            # Print each node's own wording: "already known" and
+            # "replacement transaction underpriced" both land in this
+            # bucket but mean different things to whoever reads the log.
+            return ", ".join(
+                f"{idx + 1} ({payload.get('message')})"
+                if isinstance(payload, dict) else str(idx + 1)
+                for idx, payload in buckets["stuck"]
+            ) or "-"
+
         def summary() -> str:
             return (
                 f"accepted by node(s) {fmt('accepted')}; "
-                f"already known on {fmt('stuck')}; "
+                f"re-accepted by {fmt('repeat')}; "
+                f"already known on {fmt_stuck()}; "
                 f"rejected by {fmt('permanent')}; "
                 f"transient errors on {fmt('retryable')}; "
                 f"unreachable {fmt('unreachable')} "
@@ -872,6 +1157,11 @@ class BundlerManager:
                 kind, payload = _classify_send_raw_tx_response(
                     task.result(), idx
                 )
+                if kind == "accepted":
+                    if accepted_before(idx):
+                        kind = "repeat"
+                    else:
+                        self._note_broadcast_accepted(tx_id, idx)
                 buckets[kind].append((idx, payload))
             if buckets["accepted"] and pending:
                 # Don't make the bundle round wait on the stragglers: the
@@ -882,7 +1172,7 @@ class BundlerManager:
                     task.add_done_callback(self._broadcast_tasks.discard)
                     task.add_done_callback(
                         lambda t, idx=node_index_by_task[task]:
-                            self._log_late_broadcast_response(t, idx)
+                            self._on_late_broadcast_response(t, idx, tx_id)
                     )
                 logging.info(
                     f"bundle tx broadcast: {summary()}; "
@@ -894,11 +1184,13 @@ class BundlerManager:
         if buckets["accepted"]:
             logging.info(f"bundle tx broadcast: {summary()}")
             return {"result": buckets["accepted"][0][1]}
-        if buckets["stuck"]:
+        if buckets["stuck"] or buckets["repeat"]:
             logging.warning(
                 f"bundle tx broadcast: no node accepted the tx fresh; {summary()}"
             )
-            return {"error": buckets["stuck"][0][1]}
+            if buckets["stuck"]:
+                return {"error": buckets["stuck"][0][1]}
+            return {"error": REPEAT_ACCEPT_ERROR}
         if buckets["permanent"]:
             logging.warning(f"bundle tx broadcast: {summary()}")
             return {"error": buckets["permanent"][0][1]}
@@ -909,6 +1201,29 @@ class BundlerManager:
         return await send_rpc_request_to_eth_client(
             nodes, "eth_sendRawTransaction", [raw_transaction],
         )
+
+    def _note_broadcast_accepted(self, tx_id: str, node_index: int) -> None:
+        """Record that ``node_index`` returned a hash for this signed tx,
+        so a later hash from the same node for the same tx is recognised
+        as a repeat. Bounded: the oldest tx is forgotten first."""
+        accepted_by = self._accepted_broadcasts.setdefault(tx_id, set())
+        accepted_by.add(node_index)
+        self._accepted_broadcasts.move_to_end(tx_id)
+        while len(self._accepted_broadcasts) > ACCEPTED_BROADCASTS_MAX_ENTRIES:
+            self._accepted_broadcasts.popitem(last=False)
+
+    def _on_late_broadcast_response(
+        self, task: asyncio.Task, node_index: int, tx_id: str
+    ) -> None:
+        """Done-callback for a straggler send: log its answer and, if it
+        accepted the tx, remember that — a slow node's first accept must
+        count the same as a fast node's when the tx is re-sent."""
+        self._log_late_broadcast_response(task, node_index)
+        if task.cancelled():
+            return
+        kind, _ = _classify_send_raw_tx_response(task.result(), node_index)
+        if kind == "accepted":
+            self._note_broadcast_accepted(tx_id, node_index)
 
     @staticmethod
     def _log_late_broadcast_response(task: asyncio.Task, node_index: int) -> None:
@@ -929,6 +1244,45 @@ class BundlerManager:
             f"bundle tx broadcast: late answer from node {node_index + 1}: "
             f"{kind} ({payload!r})"
         )
+
+    async def _should_reset_multiplier_on_give_up(
+        self, bundler_address: Address
+    ) -> bool:
+        """Whether giving up on a userop may reset the EOA's
+        underpriced-replacement multiplier to 100%.
+
+        Yes when nothing of ours can still be pending: no bundle tx was
+        ever recorded for this EOA, or its nonce has advanced past the
+        recorded one. Also yes once the multiplier is past the 600% cap,
+        so a nonce that never advances cannot pin it there — above the
+        cap send_bundle stops climbing and just drops the bundle on a
+        stuck error. Otherwise no, and no as well when the nonce can't
+        be read: keeping a high multiplier for one more userop costs at
+        most a larger fee cap, while resetting it under a pending tx is
+        what leaves the nonce blocked.
+        """
+        if self.gas_price_percentage_multiplier.get(bundler_address, 100) > 600:
+            return True
+        last_sent = self.last_sent_bundle_fees.get(bundler_address)
+        if last_sent is None:
+            return True
+        try:
+            nonce_result = await asyncio.wait_for(
+                send_rpc_request_to_eth_client(
+                    self.ethereum_node_urls,
+                    "eth_getTransactionCount",
+                    [bundler_address, "latest"], None, "result"
+                ),
+                timeout=2.0,
+            )
+            return int(nonce_result["result"], 16) > last_sent.nonce
+        except Exception:
+            logging.debug(
+                "bundler nonce fetch failed while giving up on a userop; "
+                "keeping the gas price multiplier",
+                exc_info=True,
+            )
+            return False
 
     async def remove_included_and_readd_to_mempool_userops_monitoring(
             self,
@@ -1040,6 +1394,10 @@ class BundlerManager:
         # Every userop in this monitor set belongs to the same EP → same
         # bundler EOA, so resolve once and scope multiplier resets to it.
         bundler_address = self._secret_for_mempool(local_mempool)[0]
+        # Answer to "does giving up on a userop reset this EOA's fee
+        # multiplier?", resolved at most once per sweep (it costs an RPC)
+        # and only if some userop is actually given up on.
+        give_up_resets_multiplier: bool | None = None
         for user_operation in list(user_operations_to_monitor.values()):
             user_operation_log = user_operations_logs_by_hash.get(
                 user_operation.user_operation_hash
@@ -1103,12 +1461,19 @@ class BundlerManager:
                 )
                 unconditional_remove.append(
                     user_operation.user_operation_hash)
-                # We're giving up on this userop, so any multiplier that
-                # accumulated while chasing its pending tx is stale — leaving
-                # it high would either overpay the next unrelated userop on
-                # this EOA or trip the <=600 cap on the very first retry and
-                # drop without climbing. Reset only this EOA's entry.
-                self.gas_price_percentage_multiplier[bundler_address] = 100
+                # We're giving up on this userop. Its multiplier is stale
+                # only if the EOA's nonce moved on; if the bundle tx we
+                # were chasing is still pending at that nonce, the next
+                # userop's bundle has to replace it, and dropping back to
+                # 100% would start that bundle below the price that just
+                # failed. Reset only this EOA's entry.
+                if give_up_resets_multiplier is None:
+                    give_up_resets_multiplier = (
+                        await self._should_reset_multiplier_on_give_up(
+                            bundler_address)
+                    )
+                if give_up_resets_multiplier:
+                    self.gas_price_percentage_multiplier[bundler_address] = 100
             elif time_diff_sec > 5:
                 logging.info(
                     f"user operation: {user_operation.user_operation_hash} "

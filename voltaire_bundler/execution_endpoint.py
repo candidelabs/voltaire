@@ -123,6 +123,7 @@ class ExecutionEndpoint(Endpoint):
         logs_fallback_recent_window: int,
         gas_price_cache: GasPriceCache,
         eip7702_auth_gas: Eip7702AuthGas | None = None,
+        bundle_tip_cap_multiplier: int = 5,
     ):
         super().__init__("bundler_endpoint")
         self.ethereum_node_urls = ethereum_node_urls
@@ -255,6 +256,7 @@ class ExecutionEndpoint(Endpoint):
             max_priority_fee_per_gas_percentage_multiplier,
             bundle_gas_estimation_multiplier,
             gas_price_cache,
+            bundle_tip_cap_multiplier=bundle_tip_cap_multiplier,
         )
         self.disable_v6 = disable_v6
         self.is_eip7702 = is_eip7702

@@ -123,6 +123,7 @@ async def main(cmd_args=sys.argv[1:], loop=None) -> None:
                 init_data.logs_fallback_recent_window,
                 init_data.gas_price_cache,
                 eip7702_auth_gas=init_data.eip7702_auth_gas,
+                bundle_tip_cap_multiplier=init_data.bundle_tip_cap_multiplier,
             )
             task_group.create_task(execution_endpoint.start_execution_endpoint())
             # Keep the gas-price cache fresh in the background. Already
