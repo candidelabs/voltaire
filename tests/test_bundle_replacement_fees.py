@@ -12,7 +12,14 @@ competes with the one already pending at that nonce. These pin:
   has actually moved on
 - --bundle_tip_cap_multiplier bounds the tip: neither the replacement
   steps nor the 30%-per-retry multiplier take it past N times the normal
-  tip, and it never drops below the pending one
+  tip, and it never drops below the pending one. In legacy mode the same
+  multiple bounds gasPrice
+- a replacement's fee cap is at least twice the node's gas price, so one
+  replacement outlasts a rising base fee and the tip stops stepping
+- "already known" for the identical pending tx does not raise fees until
+  it has been pending STUCK_REBROADCAST_PATIENCE_S
+- EntryPoints sharing a bundler key take turns on its nonce instead of
+  replacing each other's bundle
 
 The scenario is the Sepolia one: base fee rising a few percent per round
 and a 2-3 wei tip, where a plain re-quote is a few percent dearer on the
@@ -20,18 +27,20 @@ fee cap and identical on the tip, and every pool refuses it.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 from types import SimpleNamespace
 
 import pytest
 from eth_account.typed_transactions import TypedTransaction
 from hexbytes import HexBytes
+import rlp
 
 import voltaire_bundler.bundle.bundle_manager as bm
 from voltaire_bundler.bundle.bundle_manager import (
     BundlerManager,
     SentBundleFees,
-    bundle_tip_cap,
+    bundle_cost_ceiling,
     replacement_fee_floor,
     replacement_fees,
 )
@@ -40,6 +49,9 @@ from voltaire_bundler.bundle.bundle_manager import (
 BUNDLER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 ENTRYPOINT = "0x0000000071727De22E5E9d8BAf0edAc6f37da032"
+ENTRYPOINT_V9 = "0x433709009B8330FDa32311DF1C2AFA402eD8D009"
+ALREADY_KNOWN = {"code": -32000, "message": "already known"}
+UNDERPRICED = {"code": -32000, "message": "replacement transaction underpriced"}
 
 
 def quoted(gas_price: int, bump_percent: int = 100) -> int:
@@ -112,11 +124,11 @@ def test_legacy_mode_has_no_tip_to_bump():
 
 
 def test_tip_cap_is_a_multiple_of_the_normal_tip():
-    assert bundle_tip_cap(2, 110, 5) == 15           # ceil(2.2) = 3, times 5
-    assert bundle_tip_cap(10**9, 110, 5) == 5_500_000_000
-    assert bundle_tip_cap(10**9, 100, 5) == 5 * 10**9
-    assert bundle_tip_cap(0, 110, 5) == 5            # normal tip is at least 1
-    assert bundle_tip_cap(2, 110, 0) is None         # 0 disables the ceiling
+    assert bundle_cost_ceiling(2, 110, 5) == 15           # ceil(2.2) = 3, times 5
+    assert bundle_cost_ceiling(10**9, 110, 5) == 5_500_000_000
+    assert bundle_cost_ceiling(10**9, 100, 5) == 5 * 10**9
+    assert bundle_cost_ceiling(0, 110, 5) == 5            # normal tip is at least 1
+    assert bundle_cost_ceiling(2, 110, 0) is None         # 0 disables the ceiling
 
 
 def test_cap_stops_the_replacement_bump():
@@ -186,21 +198,42 @@ class Harness:
         manager.gas_price_percentage_multiplier = {}
         manager.last_sent_bundle_fees = {}
         manager.bundle_tip_cap_multiplier = 5
+        manager._send_locks = {}
+        manager._deferred_entrypoints = {}
+        # Two EntryPoints on the same bundler key; v6 not configured.
+        self.mempool = SimpleNamespace(entrypoint=ENTRYPOINT)
+        self.mempool_v9 = SimpleNamespace(entrypoint=ENTRYPOINT_V9)
+        manager.local_mempool_manager_v6 = None
+        manager.local_mempool_manager_v7 = self.mempool
+        manager.local_mempool_manager_v8 = SimpleNamespace(entrypoint="0x08")
+        manager.local_mempool_manager_v9 = self.mempool_v9
+        manager.user_operations_to_monitor_v6 = {}
+        manager.user_operations_to_monitor_v7 = {}
+        manager.user_operations_to_monitor_v8 = {}
+        manager.user_operations_to_monitor_v9 = {}
         manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
         manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
         manager.create_bundle_calldata_and_estimate_gas = self._calldata
         manager.bundle_transaction_gas = lambda gas: gas
         manager.broadcast_raw_transaction = self._broadcast
-        manager.update_monitor_status_transation_hash = lambda *_a: None
+        self.monitor_hashes: list[str] = []
+        manager.update_monitor_status_transation_hash = (
+            lambda _ops, tx_hash: self.monitor_hashes.append(tx_hash))
         monkeypatch.setattr(bm, "send_rpc_request_to_eth_client", self._rpc)
         monkeypatch.setattr(
             BundlerManager, "update_included_status",
             staticmethod(lambda *_a: None),
         )
         self.manager = manager
-        self.mempool = SimpleNamespace(entrypoint=ENTRYPOINT)
         self.ops = [SimpleNamespace(
+            user_operation_hash="0x" + "a7" * 32,
             sender_address="0x" + "aa" * 20,
+            factory_address_lowercase=None,
+            paymaster_address_lowercase=None,
+        )]
+        self.ops_v9 = [SimpleNamespace(
+            user_operation_hash="0x" + "a9" * 32,
+            sender_address="0x" + "bb" * 20,
             factory_address_lowercase=None,
             paymaster_address_lowercase=None,
         )]
@@ -219,13 +252,25 @@ class Harness:
         return {"result": hex(self.nonce)}
 
     async def _broadcast(self, raw_transaction):
-        tx = TypedTransaction.from_bytes(HexBytes(raw_transaction)).as_dict()
         self.raw.append(raw_transaction)
-        self.sent.append({
-            "nonce": tx["nonce"],
-            "fee": tx["maxFeePerGas"],
-            "tip": tx["maxPriorityFeePerGas"],
-        })
+        if self.manager.is_legacy_mode:
+            # Legacy tx: rlp([nonce, gasPrice, gas, to, value, data, v, r, s])
+            fields = rlp.decode(bytes(HexBytes(raw_transaction)))
+            self.sent.append({
+                "nonce": int.from_bytes(fields[0], "big"),
+                "fee": int.from_bytes(fields[1], "big"),
+                "tip": None,
+                "to": "0x" + fields[3].hex(),
+            })
+        else:
+            tx = TypedTransaction.from_bytes(
+                HexBytes(raw_transaction)).as_dict()
+            self.sent.append({
+                "nonce": tx["nonce"],
+                "fee": tx["maxFeePerGas"],
+                "tip": tx["maxPriorityFeePerGas"],
+                "to": "0x" + bytes(tx["to"]).hex(),
+            })
         if self.broadcast_result is not None:
             result, self.broadcast_result = self.broadcast_result, None
             return result
@@ -233,6 +278,12 @@ class Harness:
 
     async def send(self):
         await self.manager.send_bundle(self.ops, self.mempool, 0)
+
+    async def send_v9(self):
+        await self.manager.send_bundle(self.ops_v9, self.mempool_v9, 0)
+
+    def fees(self) -> list[tuple[int, int | None]]:
+        return [(tx["fee"], tx["tip"]) for tx in self.sent]
 
 
 @pytest.fixture
@@ -243,7 +294,8 @@ def harness(monkeypatch):
 @pytest.mark.asyncio
 async def test_first_send_uses_the_quote(harness):
     await harness.send()
-    assert harness.sent == [{"nonce": 7, "fee": quoted(100_000), "tip": 3}]
+    assert harness.fees() == [(quoted(100_000), 3)]
+    assert harness.sent[0]["nonce"] == 7
 
 
 @pytest.mark.asyncio
@@ -254,33 +306,44 @@ async def test_rising_base_fee_resend_is_a_valid_replacement(harness):
 
     first, second = harness.sent
     assert quoted(103_000) * 10 < first["fee"] * 11
-    assert second["fee"] == replacement_fee_floor(first["fee"])
+    # Not just the 12.5% floor: twice the node's gas price, so the next
+    # rising blocks do not force another replacement.
+    assert second["fee"] == 206_000 > replacement_fee_floor(first["fee"])
     assert second["tip"] == 4
     assert second["fee"] * 10 > first["fee"] * 11
     assert second["tip"] * 10 > first["tip"] * 11
 
 
 @pytest.mark.asyncio
-async def test_every_round_of_a_slow_climb_outbids_the_previous_one(harness):
+async def test_one_replacement_settles_a_slow_climb(harness):
+    # Base fee +4% a round for ten rounds (+48% in all). The first
+    # replacement lands at twice the market, so every later round finds
+    # the pending tx still ahead of the quote and re-sends it untouched:
+    # one tip step in total, not one per round.
     await harness.send()
-    for _ in range(6):
+    for _ in range(10):
         harness.gas_price = int(harness.gas_price * 1.04)
         await harness.send()
 
-    # Each round either re-broadcasts the pending tx untouched (the
-    # quote has not caught up with it yet) or outbids it by a full
-    # replacement step on both components. Never anything in between.
-    replaced = 0
-    pairs = zip(harness.sent, harness.sent[1:], harness.raw, harness.raw[1:])
-    for prev, cur, prev_raw, cur_raw in pairs:
-        if cur_raw == prev_raw:
-            continue
-        replaced += 1
-        assert cur["fee"] * 10 > prev["fee"] * 11
-        assert cur["tip"] * 10 > prev["tip"] * 11
-    assert replaced >= 2
-    # And the cap ends up above the final quote, i.e. it tracked the market.
-    assert harness.sent[-1]["fee"] >= quoted(harness.gas_price)
+    distinct = list(dict.fromkeys(harness.raw))
+    assert len(distinct) == 2
+    assert [tx["tip"] for tx in harness.sent] == [3] + [4] * 10
+    # The pending cap is still above the base fee after the whole climb.
+    assert harness.sent[-1]["fee"] > harness.gas_price
+
+
+@pytest.mark.asyncio
+async def test_a_second_replacement_follows_once_the_market_doubles(harness):
+    await harness.send()
+    harness.gas_price = 104_000
+    await harness.send()              # cap 208,000
+    harness.gas_price = 200_000       # quote 220,000 overtakes it
+    await harness.send()
+
+    first, second, third = harness.sent
+    assert third["fee"] == 400_000    # 2x the new gas price
+    assert third["fee"] * 10 > second["fee"] * 11
+    assert third["tip"] == 5
 
 
 @pytest.mark.asyncio
@@ -304,8 +367,8 @@ async def test_changed_bundle_at_same_quote_is_bumped(harness):
 
     first, second = harness.sent
     assert harness.raw[0] != harness.raw[1]
-    assert second == {
-        "nonce": 7, "fee": replacement_fee_floor(quoted(100_000)), "tip": 4}
+    assert (second["fee"], second["tip"]) == (200_000, 4)
+    assert second["fee"] * 10 > first["fee"] * 11
 
 
 @pytest.mark.asyncio
@@ -316,7 +379,8 @@ async def test_new_nonce_starts_from_the_quote_again(harness):
     harness.nonce = 8  # the bundle landed
     await harness.send()
 
-    assert harness.sent[2] == {"nonce": 8, "fee": quoted(103_000), "tip": 3}
+    assert harness.sent[2]["nonce"] == 8
+    assert harness.fees()[2] == (quoted(103_000), 3)
 
 
 @pytest.mark.asyncio
@@ -328,22 +392,69 @@ async def test_refused_send_is_not_recorded_as_pending(harness):
     harness.gas_price = 101_000
     await harness.send()
     # Nothing is pending, so the plain quote is used.
-    assert harness.sent[1] == {"nonce": 7, "fee": quoted(101_000), "tip": 3}
+    assert harness.fees()[1] == (quoted(101_000), 3)
+
+
+# --- "already known" / refused sends -------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_stuck_error_bumps_and_resends_as_a_replacement(harness):
+async def test_already_known_for_the_pending_tx_does_not_raise_fees(harness):
+    # 12 s blocks, 6 s re-send: the tx is simply waiting for a block.
     await harness.send()
-    harness.broadcast_result = {
-        "error": {"code": -32000, "message": "already known"}}
-    await harness.send()  # identical tx refused -> +30% -> recursive send
+    for _ in range(3):
+        harness.broadcast_result = {"error": ALREADY_KNOWN}
+        await harness.send()
 
+    assert len(set(harness.raw)) == 1
+    assert harness.manager.gas_price_percentage_multiplier == {}
+    assert harness.manager.last_sent_bundle_fees[BUNDLER].max_priority_fee_per_gas == 3
+    # The userops keep pointing at the pending tx's real hash.
+    assert harness.monitor_hashes[-1] == bm._raw_tx_hash(harness.raw[0])
+
+
+@pytest.mark.asyncio
+async def test_pending_tx_past_patience_gets_one_replacement_step(harness):
+    await harness.send()
+    record = harness.manager.last_sent_bundle_fees[BUNDLER]
+    record.sent_at -= bm.STUCK_REBROADCAST_PATIENCE_S + 1
+    harness.broadcast_result = {"error": ALREADY_KNOWN}
+    await harness.send()
+
+    first, refused, replaced = harness.sent
+    assert harness.raw[0] == harness.raw[1] != harness.raw[2]
+    assert (replaced["fee"], replaced["tip"]) == (200_000, 4)
+    # A step, not the 30% multiplier: the quote was never what lagged.
+    assert harness.manager.gas_price_percentage_multiplier == {}
+    # And the clock restarts for the new tx.
+    harness.broadcast_result = {"error": ALREADY_KNOWN}
+    await harness.send()
+    assert len(harness.sent) == 4 and harness.raw[3] == harness.raw[2]
+
+
+@pytest.mark.asyncio
+async def test_refused_new_tx_raises_the_multiplier_without_looping(harness):
+    # The pools hold a dearer tx than the record knows about (e.g. the
+    # record was lost in a restart). Each refusal adds 30% to the
+    # multiplier; while that still prices under the replacement headroom
+    # the retry would sign the same tx, so it stops and waits a round.
+    await harness.send()
+    harness.call_data = "0x5678"
+    harness.broadcast_result = {"error": UNDERPRICED}
+    await harness.send()
     assert harness.manager.gas_price_percentage_multiplier[BUNDLER] == 130
-    first, refused, resent = harness.sent
-    assert refused == first
-    assert resent["fee"] == quoted(100_000, 130)
-    assert resent["tip"] == 4        # ceil(2 * 1.1 * 1.3) is still 3
-    assert resent["tip"] * 10 > first["tip"] * 11
+    assert len(harness.sent) == 2  # refused once, not re-sent identically
+
+    harness.broadcast_result = {"error": UNDERPRICED}
+    await harness.send()
+    assert harness.manager.gas_price_percentage_multiplier[BUNDLER] == 160
+    harness.broadcast_result = {"error": UNDERPRICED}
+    await harness.send()
+    # 190%: the quote (100,000 * 1.1 * 1.9) now exceeds the 2x headroom,
+    # so the retry is a different, dearer tx and goes out.
+    assert harness.manager.gas_price_percentage_multiplier[BUNDLER] == 190
+    assert harness.sent[-1]["fee"] == quoted(100_000, 190) > 200_000
+    assert harness.raw[-1] != harness.raw[-2]
 
 
 @pytest.mark.asyncio
@@ -392,7 +503,155 @@ async def test_tip_ceiling_bounds_the_underpriced_multiplier(harness):
     harness.tip = 1_000
     harness.manager.gas_price_percentage_multiplier[BUNDLER] = 600
     await harness.send()
-    assert harness.sent[0]["tip"] == bundle_tip_cap(1_000, 110, 5) == 5_500
+    assert harness.sent[0]["tip"] == bundle_cost_ceiling(1_000, 110, 5) == 5_500
+
+
+# --- replacement headroom / legacy ceiling (pure) -----------------------
+
+
+def test_replacement_fee_cap_gets_the_headroom():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=1000, max_priority_fee_per_gas=3)
+    assert replacement_fees(
+        last, 7, 1010, 3, min_replacement_fee=2000) == (2000, 4)
+    # Headroom is for replacements only: an untouched re-send keeps its fees.
+    assert replacement_fees(
+        last, 7, 1000, 3, min_replacement_fee=2000) == (1000, 3)
+    # And never for a first send.
+    assert replacement_fees(
+        None, 7, 1000, 3, min_replacement_fee=2000) == (1000, 3)
+
+
+def test_legacy_ceiling_bounds_the_gas_price():
+    last = SentBundleFees(nonce=7, max_fee_per_gas=5000, max_priority_fee_per_gas=None)
+    assert replacement_fees(last, 7, 5100, None) == (5625, None)
+    assert replacement_fees(last, 7, 5100, None, max_fee=5500) == (5500, None)
+    # At the ceiling the pending price is kept, never lowered.
+    assert replacement_fees(last, 7, 5100, None, max_fee=4000) == (5000, None)
+    assert replacement_fees(
+        last, 7, 5000, None, force_bump=True, max_fee=5000) == (5000, None)
+    assert replacement_fees(None, 7, 9000, None, max_fee=5500) == (5500, None)
+
+
+# --- legacy mode ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_legacy_gas_price_stops_at_five_times_normal(harness):
+    # Legacy: the gas price is paid in full, so it gets the ceiling the
+    # tip gets elsewhere, and no 2x replacement headroom.
+    harness.manager.is_legacy_mode = True
+    for i in range(30):
+        harness.call_data = "0x" + f"{i:04x}"
+        await harness.send()
+
+    prices = [tx["fee"] for tx in harness.sent]
+    assert prices[0] == quoted(100_000)
+    assert prices[1] == replacement_fee_floor(prices[0])  # no 2x jump
+    assert max(prices) == prices[-1] == 5 * quoted(100_000)
+    assert prices == sorted(prices)
+
+
+@pytest.mark.asyncio
+async def test_legacy_at_the_ceiling_does_not_loop_on_refusals(harness):
+    harness.manager.is_legacy_mode = True
+    harness.manager.last_sent_bundle_fees[BUNDLER] = SentBundleFees(
+        nonce=7, max_fee_per_gas=5 * quoted(100_000),
+        max_priority_fee_per_gas=None, entrypoint=ENTRYPOINT,
+    )
+    harness.broadcast_result = {"error": UNDERPRICED}
+    await asyncio.wait_for(harness.send(), timeout=2)
+
+    # One send at the ceiling; the retry would be the same tx, so it stops.
+    assert len(harness.sent) == 1
+    assert harness.sent[0]["fee"] == 5 * quoted(100_000)
+
+
+# --- EntryPoints sharing one bundler key --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_second_entrypoint_waits_for_the_shared_nonce(harness):
+    harness.manager.user_operations_to_monitor_v7 = {"a7": object()}
+    harness.manager.user_operations_to_monitor_v9 = {"a9": object()}
+    await harness.send()
+    await harness.send_v9()
+    await harness.send_v9()
+
+    # Only v0.7's bundle went out; v0.9's did not replace it.
+    assert [tx["to"] for tx in harness.sent] == [ENTRYPOINT.lower()]
+    assert harness.manager._deferred_entrypoints[BUNDLER] == [ENTRYPOINT_V9]
+    record = harness.manager.last_sent_bundle_fees[BUNDLER]
+    assert record.entrypoint == ENTRYPOINT
+    assert record.max_priority_fee_per_gas == 3  # no replacement step paid
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sends_on_one_key_do_not_race(harness):
+    # send_next_bundle gathers the per-EntryPoint sends. Both read the
+    # same nonce; the lock makes the second see the first's record.
+    harness.manager.user_operations_to_monitor_v7 = {"a7": object()}
+    harness.manager.user_operations_to_monitor_v9 = {"a9": object()}
+    await asyncio.gather(harness.send(), harness.send_v9())
+
+    assert len(harness.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_held_back_entrypoint_goes_first_once_the_nonce_frees(harness):
+    manager = harness.manager
+    manager.user_operations_to_monitor_v7 = {"a7": object()}
+    manager.user_operations_to_monitor_v9 = {"a9": object()}
+    await harness.send()
+    await harness.send_v9()  # held back
+
+    sends = [(harness.mempool_v9, [], 0), (manager.local_mempool_manager_v8, [], 0),
+             (harness.mempool, [], 0)]
+    # Default order is v9, v8, v7 and v9 is the one waiting: unchanged.
+    assert [s[0] for s in manager._order_sends_for_shared_keys(sends)] == [
+        harness.mempool_v9, manager.local_mempool_manager_v8, harness.mempool]
+
+    # Now the other way round: v9 holds the nonce, v7 was held back.
+    manager._deferred_entrypoints[BUNDLER] = [ENTRYPOINT]
+    assert manager._order_sends_for_shared_keys(sends)[0][0] is harness.mempool
+
+    # v0.7's bundle landed: nonce 8 is free and v0.9 takes it at the
+    # plain quote, which clears its place in the queue.
+    manager._deferred_entrypoints[BUNDLER] = [ENTRYPOINT_V9]
+    harness.nonce = 8
+    await harness.send_v9()
+    assert harness.sent[-1]["to"] == ENTRYPOINT_V9.lower()
+    assert harness.fees()[-1] == (quoted(100_000), 3)
+    assert manager._deferred_entrypoints[BUNDLER] == []
+
+
+@pytest.mark.asyncio
+async def test_orphaned_bundle_of_another_entrypoint_is_replaced(harness):
+    # v0.7 gave up on its userops (monitor set empty) but its tx still
+    # sits at the nonce. v0.9 must not wait forever: it replaces it.
+    harness.manager.user_operations_to_monitor_v7 = {"a7": object()}
+    await harness.send()
+    harness.manager.user_operations_to_monitor_v7 = {}
+    await harness.send_v9()
+
+    first, second = harness.sent
+    assert second["to"] == ENTRYPOINT_V9.lower()
+    assert second["fee"] * 10 > first["fee"] * 11
+    assert second["tip"] == 4
+    assert harness.manager.last_sent_bundle_fees[BUNDLER].entrypoint == ENTRYPOINT_V9
+
+
+@pytest.mark.asyncio
+async def test_entrypoints_on_separate_keys_are_independent(harness):
+    other_key = ("0x" + "cc" * 20, PRIVATE_KEY)
+    harness.manager._secret_for_mempool = (
+        lambda m: other_key if m is harness.mempool_v9 else (BUNDLER, PRIVATE_KEY))
+    harness.manager.user_operations_to_monitor_v7 = {"a7": object()}
+    await harness.send()
+    # No shared record, so nothing holds v0.9 back (signing fails on the
+    # made-up key/address pair, which is past the point under test).
+    with pytest.raises(TypeError, match="from field must match"):
+        await harness.send_v9()
+    assert BUNDLER not in harness.manager._deferred_entrypoints
 
 
 # --- multiplier reset on give-up ----------------------------------------

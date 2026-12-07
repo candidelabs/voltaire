@@ -523,3 +523,53 @@ def test_accepted_broadcasts_map_is_bounded(monkeypatch):
     for tx_id in ("t1", "t2", "t3"):
         manager._note_broadcast_accepted(tx_id, 0)
     assert list(manager._accepted_broadcasts) == ["t2", "t3"]
+
+
+@pytest.mark.asyncio
+async def test_repeat_accept_does_not_wait_out_a_hanging_node(no_retry, retry, monkeypatch):
+    # Node a hangs for the full per-node timeout; node b only has a
+    # repeat accept to offer. The round must not stall on a.
+    monkeypatch.setattr(bm, "REPEAT_ACCEPT_GRACE_S", 0.05)
+    fake = no_retry({
+        "http://a": ConnectionError("refused"),
+        "http://b": {"result": TX_HASH},
+    })
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+    await manager.broadcast_raw_transaction(RAW_TX)
+
+    fake.by_url["http://a"] = "hang"
+    second = await asyncio.wait_for(
+        manager.broadcast_raw_transaction(RAW_TX), timeout=1)
+
+    assert second == {"error": bm.REPEAT_ACCEPT_ERROR}
+    # The slow send keeps running under supervision, as on a first accept.
+    assert len(manager._broadcast_tasks) == 1
+    await drain(manager)
+
+
+@pytest.mark.asyncio
+async def test_fresh_accept_inside_the_grace_window_still_wins(no_retry, retry, monkeypatch):
+    monkeypatch.setattr(bm, "REPEAT_ACCEPT_GRACE_S", 5)
+    release = asyncio.Event()
+    state = {"round": 1}
+
+    async def fake(url, method, params=None):
+        if url == "http://a":
+            if state["round"] == 1:
+                raise ConnectionError("refused")
+            await release.wait()
+        return {"result": TX_HASH}
+
+    monkeypatch.setattr(bm, "send_rpc_request_to_eth_client_no_retry", fake)
+    retry({"result": "unused"})
+    manager = make_manager(["http://a", "http://b"])
+    await manager.broadcast_raw_transaction(RAW_TX)
+
+    state["round"] = 2
+    second = asyncio.create_task(manager.broadcast_raw_transaction(RAW_TX))
+    await asyncio.sleep(0.01)   # b's repeat accept is in, a still pending
+    assert not second.done()
+    release.set()               # a accepts for the first time
+
+    assert await asyncio.wait_for(second, timeout=1) == {"result": TX_HASH}

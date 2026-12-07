@@ -478,7 +478,10 @@ def initialize_argument_parser() -> ArgumentParser:
             "each time; this bounds how far that can go. Once the ceiling "
             "is reached a replacement keeps its tip, so nodes that require "
             "a tip bump refuse it until the pending transaction lands or "
-            "the node's tip quote rises. 0 disables the ceiling, "
+            "the node's tip quote rises. In --legacy_mode the same multiple "
+            "caps gasPrice instead (measured against node gas price * "
+            "max_fee_per_gas_percentage_multiplier /100), since there the "
+            "gas price is paid in full. 0 disables the ceiling, "
             "defaults to 5"
         ),
         nargs="?",

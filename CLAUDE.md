@@ -65,7 +65,7 @@ poetry run python3 -m voltaire_bundler \
 - `--eip7623`: On by default: preVerificationGas and the bundle gas limit cover the EIP-7623 calldata floor (Ethereum since Pectra; see `gas/calldata_floor.py`). Pass `--eip7623 false` on chains without the floor (e.g. Arbitrum) to stop overcharging calldata-heavy ops. `--eip8037` implies the EIP-7976 floor
 - `--eip8037`: Chain prices state creation per EIP-8037 (Glamsterdam): simulations run at 2**24 gas and bundles are kept within 2**24 gas (see `gas/eip8037.py`). Don't enable on Somnia
 - `--bundle_interval N`: Seconds between bundle submission attempts (default: 2)
-- `--bundle_tip_cap_multiplier N`: Ceiling on a bundle tx's `maxPriorityFeePerGas`, as a multiple of the normal tip (node quote × `--max_priority_fee_per_gas_percentage_multiplier`). Bounds the 12.5%-per-replacement tip climb while a bundle tx is stuck at a nonce (default: 5, `0` disables)
+- `--bundle_tip_cap_multiplier N`: Ceiling on a bundle tx's `maxPriorityFeePerGas`, as a multiple of the normal tip (node quote × `--max_priority_fee_per_gas_percentage_multiplier`). Bounds the 12.5%-per-replacement tip climb while a bundle tx is stuck at a nonce; in `--legacy_mode` it caps `gasPrice` the same way (default: 5, `0` disables)
 
 ## Architecture Overview
 
