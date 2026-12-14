@@ -55,6 +55,26 @@ def test_known_selector_with_undecodable_arguments_stays_unknown():
     )
 
 
+def test_surplus_data_after_a_known_error_stays_unknown():
+    # not the encoding of the listed error, so likely a selector collision
+    no_arguments = bytes.fromhex("d6bda275") + b"\xff" * 32
+    assert decode_revert_bytes(no_arguments) == (
+        "unknown revert (selector 0xd6bda275): 0x" + no_arguments.hex()
+    )
+    one_argument = revert_data("InsufficientBalance(uint256)", ["uint256"], [5])
+    assert decode_revert_bytes(one_argument) == "InsufficientBalance(5)"
+    assert decode_revert_bytes(one_argument + b"junk").startswith(
+        "unknown revert (selector 0x92665351): 0x"
+    )
+
+
+def test_inner_custom_error_of_failed_op_with_revert_is_named():
+    # callers pass the inner revert of FailedOpWithRevert through unchanged
+    inner = revert_data("NotEntryPoint()", [], [])
+    assert inner.hex() == "d663742a"
+    assert decode_revert_bytes(inner) == "NotEntryPoint()"
+
+
 def test_unlisted_selector_stays_unknown():
     assert decode_revert_bytes(bytes.fromhex("deadbeef")) == (
         "unknown revert (selector 0xdeadbeef): 0xdeadbeef"
@@ -76,6 +96,15 @@ def test_table_has_no_duplicate_or_reserved_selectors():
     # decoded before the table is consulted
     assert bytes.fromhex("08c379a0") not in CUSTOM_ERRORS  # Error(string)
     assert bytes.fromhex("4e487b71") not in CUSTOM_ERRORS  # Panic(uint256)
+    # dispatched on by the gas managers before the table is consulted
+    for selector in (
+        "220266b6",  # FailedOp
+        "65c8fd4d",  # FailedOpWithRevert
+        "deb13018",  # SimulationResult
+        "22cf94e6",  # EstimateCallGasContinuation
+        "59f233d2",  # EstimateCallGasRevertAtMax
+    ):
+        assert bytes.fromhex(selector) not in CUSTOM_ERRORS
 
 
 @pytest.mark.parametrize("signature", CUSTOM_ERROR_SIGNATURES)
@@ -89,6 +118,7 @@ def test_every_listed_error_decodes(signature: str):
         "bytes": b"\x44" * 5,
     }
     values = [samples[t] for t in argument_types]
-    decoded = decode_revert_bytes(revert_data(signature, argument_types, values))
+    decoded = decode_revert_bytes(
+        revert_data(signature, list(argument_types), values))
     assert decoded.startswith(name + "(") and decoded.endswith(")")
     assert "unknown revert" not in decoded

@@ -1126,10 +1126,14 @@ def decode_revert_bytes(revert_data: bytes) -> str:
         elif selector in CUSTOM_ERRORS:
             name, argument_types = CUSTOM_ERRORS[selector]
             arguments = decode(argument_types, params)
-            return (
-                f"{name}("
-                f"{', '.join(_format_error_argument(a) for a in arguments)})"
-            )
+            # only name the error when the data is exactly its encoding:
+            # surplus bytes mean another error shares the selector, and the
+            # raw data below says more than a name that drops them
+            if encode(argument_types, arguments) == params:
+                return (
+                    f"{name}("
+                    f"{', '.join(_format_error_argument(a) for a in arguments)})"
+                )
     except Exception:
         pass
     return f"unknown revert (selector 0x{selector.hex()}): 0x{revert_data.hex()}"

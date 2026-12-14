@@ -5,6 +5,9 @@ Revert data of a custom error is its 4-byte selector followed by the ABI
 encoded arguments, so the name is only recoverable when the signature is
 known. Signatures listed here are matched on the selector alone: a different
 error that shares a selector would be reported under the listed name.
+
+Each signature was taken from a public signature database for a selector seen
+in reverts, and kept only if it hashes back to that selector.
 """
 from eth_utils import keccak
 
@@ -133,13 +136,13 @@ def _selector(signature: str) -> bytes:
     return keccak(text=signature)[:4]
 
 
-def _argument_types(signature: str) -> list[str]:
+def _argument_types(signature: str) -> tuple[str, ...]:
     arguments = signature[signature.index("(") + 1:-1]
-    return arguments.split(",") if arguments else []
+    return tuple(arguments.split(",")) if arguments else ()
 
 
 # selector -> (error name, ABI types of its arguments)
-CUSTOM_ERRORS: dict[bytes, tuple[str, list[str]]] = {
+CUSTOM_ERRORS: dict[bytes, tuple[str, tuple[str, ...]]] = {
     _selector(signature): (
         signature[:signature.index("(")], _argument_types(signature)
     )
