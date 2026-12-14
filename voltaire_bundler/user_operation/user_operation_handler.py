@@ -14,6 +14,7 @@ from voltaire_bundler.utils.eth_client_utils import \
 from voltaire_bundler.utils import latest_block_cache
 from typing import Any
 from ..gas.gas_manager import GasManager
+from .custom_errors import CUSTOM_ERRORS
 from .models import (Log, ReceiptInfo, UserOperationReceiptInfo)
 
 
@@ -1098,9 +1099,16 @@ PANIC_REASONS = {
 }
 
 
+def _format_error_argument(value: Any) -> str:
+    if isinstance(value, bytes):
+        return "0x" + value.hex()
+    return str(value)
+
+
 def decode_revert_bytes(revert_data: bytes) -> str:
     """Best-effort decode of raw revert data (Error(string), Panic(uint256),
-    or an unrecognized selector) into a human-readable message."""
+    a known custom error, or an unrecognized selector) into a human-readable
+    message."""
     if len(revert_data) == 0:
         return "no revert data"
 
@@ -1114,6 +1122,13 @@ def decode_revert_bytes(revert_data: bytes) -> str:
             return (
                 f"panic: {PANIC_REASONS.get(code, 'unknown panic code')} "
                 f"(0x{code:02x})"
+            )
+        elif selector in CUSTOM_ERRORS:
+            name, argument_types = CUSTOM_ERRORS[selector]
+            arguments = decode(argument_types, params)
+            return (
+                f"{name}("
+                f"{', '.join(_format_error_argument(a) for a in arguments)})"
             )
     except Exception:
         pass
