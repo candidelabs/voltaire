@@ -1108,7 +1108,7 @@ def _format_error_argument(value: Any) -> str:
 def decode_revert_bytes(revert_data: bytes) -> str:
     """Best-effort decode of raw revert data (Error(string), Panic(uint256),
     a known custom error, or an unrecognized selector) into a human-readable
-    message."""
+    message. Anything but Error and Panic keeps its selector and raw data."""
     if len(revert_data) == 0:
         return "no revert data"
 
@@ -1123,20 +1123,22 @@ def decode_revert_bytes(revert_data: bytes) -> str:
                 f"panic: {PANIC_REASONS.get(code, 'unknown panic code')} "
                 f"(0x{code:02x})"
             )
-        elif selector in CUSTOM_ERRORS:
-            name, argument_types = CUSTOM_ERRORS[selector]
-            arguments = decode(argument_types, params)
-            # only name the error when the data is exactly its encoding:
-            # surplus bytes mean another error shares the selector, and the
-            # raw data below says more than a name that drops them
-            if encode(argument_types, arguments) == params:
-                return (
-                    f"{name}("
-                    f"{', '.join(_format_error_argument(a) for a in arguments)})"
-                )
     except Exception:
         pass
-    return f"unknown revert (selector 0x{selector.hex()}): 0x{revert_data.hex()}"
+
+    # the selector and the raw data always follow, named or not: the name is
+    # matched on the selector alone, and a client may decode with its own ABI
+    name = "unknown"
+    if selector in CUSTOM_ERRORS:
+        name, argument_types = CUSTOM_ERRORS[selector]
+        try:
+            arguments = decode(argument_types, params)
+            name += (
+                f"({', '.join(_format_error_argument(a) for a in arguments)})"
+            )
+        except Exception:
+            pass
+    return f"{name} revert (selector 0x{selector.hex()}): 0x{revert_data.hex()}"
 
 
 @cache

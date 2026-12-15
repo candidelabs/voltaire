@@ -14,22 +14,33 @@ def revert_data(signature: str, types: list[str], values: list) -> bytes:
     return keccak(text=signature)[:4] + encode(types, values)
 
 
+def raw(data: bytes) -> str:
+    """The part every non Error/Panic message ends with."""
+    return f" revert (selector 0x{data[:4].hex()}): 0x{data.hex()}"
+
+
 def test_failed_call_is_named():
     # OpenZeppelin's FailedCall(), e.g. an account forwarding more ETH than
     # it holds once the prefund is paid
-    assert decode_revert_bytes(bytes.fromhex("d6bda275")) == "FailedCall()"
+    assert decode_revert_bytes(bytes.fromhex("d6bda275")) == (
+        "FailedCall() revert (selector 0xd6bda275): 0xd6bda275"
+    )
 
 
 def test_uint_argument_is_decoded():
     data = revert_data("ECDSAInvalidSignatureLength(uint256)", ["uint256"], [64])
     assert data[:4].hex() == "fce698f7"
-    assert decode_revert_bytes(data) == "ECDSAInvalidSignatureLength(64)"
+    assert decode_revert_bytes(data) == (
+        "ECDSAInvalidSignatureLength(64)" + raw(data)
+    )
 
 
 def test_address_argument_is_decoded():
     bundler = "0x3cfdc212769c890907bce93d3d8c2c53de6a7a89"
     data = revert_data("BundlerNotAllowed(address)", ["address"], [bundler])
-    assert decode_revert_bytes(data) == f"BundlerNotAllowed({bundler})"
+    assert decode_revert_bytes(data) == (
+        f"BundlerNotAllowed({bundler})" + raw(data)
+    )
 
 
 def test_fixed_bytes_argument_is_hex():
@@ -38,46 +49,44 @@ def test_fixed_bytes_argument_is_hex():
         ["bytes4"],
         [bytes.fromhex("e9ae5c53")],
     )
-    assert decode_revert_bytes(data) == "UnsupportedExecutionFunction(0xe9ae5c53)"
+    assert decode_revert_bytes(data) == (
+        "UnsupportedExecutionFunction(0xe9ae5c53)" + raw(data)
+    )
 
 
 def test_several_arguments_with_dynamic_bytes():
     inner = bytes.fromhex("d6bda275")
-    data = revert_data("ExecuteError(uint256,bytes)", ["uint256", "bytes"], [1, inner])
-    assert decode_revert_bytes(data) == "ExecuteError(1, 0xd6bda275)"
-
-
-def test_known_selector_with_undecodable_arguments_stays_unknown():
-    # the selector of InsufficientBalance(uint256) without its argument
-    data = bytes.fromhex("92665351") + b"\x01"
+    data = revert_data(
+        "ExecuteError(uint256,bytes)", ["uint256", "bytes"], [1, inner])
     assert decode_revert_bytes(data) == (
-        "unknown revert (selector 0x92665351): 0x9266535101"
+        "ExecuteError(1, 0xd6bda275)" + raw(data)
     )
 
 
-def test_surplus_data_after_a_known_error_stays_unknown():
-    # not the encoding of the listed error, so likely a selector collision
-    no_arguments = bytes.fromhex("d6bda275") + b"\xff" * 32
-    assert decode_revert_bytes(no_arguments) == (
-        "unknown revert (selector 0xd6bda275): 0x" + no_arguments.hex()
+def test_undecodable_arguments_keep_the_name_without_arguments():
+    # InsufficientBalance(uint256) without its argument
+    truncated = bytes.fromhex("92665351") + b"\x01"
+    assert decode_revert_bytes(truncated) == (
+        "InsufficientBalance revert (selector 0x92665351): 0x9266535101"
     )
-    one_argument = revert_data("InsufficientBalance(uint256)", ["uint256"], [5])
-    assert decode_revert_bytes(one_argument) == "InsufficientBalance(5)"
-    assert decode_revert_bytes(one_argument + b"junk").startswith(
-        "unknown revert (selector 0x92665351): 0x"
-    )
+    # an address with dirty upper bytes is not a valid encoding
+    dirty = keccak(text="BundlerNotAllowed(address)")[:4] + b"\xff" * 32
+    assert decode_revert_bytes(dirty) == "BundlerNotAllowed" + raw(dirty)
 
 
-def test_inner_custom_error_of_failed_op_with_revert_is_named():
-    # callers pass the inner revert of FailedOpWithRevert through unchanged
-    inner = revert_data("NotEntryPoint()", [], [])
-    assert inner.hex() == "d663742a"
-    assert decode_revert_bytes(inner) == "NotEntryPoint()"
+def test_surplus_data_stays_in_the_message():
+    # ABI decoding ignores bytes after the arguments; the raw data shows them
+    data = bytes.fromhex("d6bda275") + b"\xff" * 32
+    assert decode_revert_bytes(data) == "FailedCall()" + raw(data)
+    assert decode_revert_bytes(data).endswith("ff" * 32)
 
 
 def test_unlisted_selector_stays_unknown():
     assert decode_revert_bytes(bytes.fromhex("deadbeef")) == (
         "unknown revert (selector 0xdeadbeef): 0xdeadbeef"
+    )
+    assert decode_revert_bytes(b"\xde\xad") == (
+        "unknown revert (selector 0xdead): 0xdead"
     )
 
 
@@ -118,7 +127,8 @@ def test_every_listed_error_decodes(signature: str):
         "bytes": b"\x44" * 5,
     }
     values = [samples[t] for t in argument_types]
-    decoded = decode_revert_bytes(
-        revert_data(signature, list(argument_types), values))
-    assert decoded.startswith(name + "(") and decoded.endswith(")")
-    assert "unknown revert" not in decoded
+    data = revert_data(signature, list(argument_types), values)
+    decoded = decode_revert_bytes(data)
+    # the arguments decoded: the name is followed by them, not by " revert"
+    assert decoded.startswith(name + "(")
+    assert decoded.endswith(")" + raw(data))

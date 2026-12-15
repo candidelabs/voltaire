@@ -4,7 +4,8 @@ contracts they call commonly revert with.
 Revert data of a custom error is its 4-byte selector followed by the ABI
 encoded arguments, so the name is only recoverable when the signature is
 known. Signatures listed here are matched on the selector alone: a different
-error that shares a selector would be reported under the listed name.
+error that shares a selector would be reported under the listed name, which
+is why the message always carries the selector and the raw data too.
 
 Each signature was taken from a public signature database for a selector seen
 in reverts, and kept only if it hashes back to that selector.
