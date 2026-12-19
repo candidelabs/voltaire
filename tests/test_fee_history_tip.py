@@ -1,9 +1,19 @@
-"""eth_feeHistory tip: parsing and the on-demand cache."""
+"""eth_feeHistory tip: parsing, the on-demand cache, and its use in
+voltaire_feesPerGas.
+
+The bundle sender's use of it (switching a pending bundle tx to this
+tip) is covered in test_bundle_replacement_fees.py.
+"""
 from __future__ import annotations
+
+import math
+from types import SimpleNamespace
 
 import pytest
 
+import voltaire_bundler.execution_endpoint as ee
 import voltaire_bundler.gas.fee_history_tip as fht
+from voltaire_bundler.execution_endpoint import ExecutionEndpoint
 from voltaire_bundler.gas.fee_history_tip import (
     FeeHistoryTipCache,
     parse_fee_history,
@@ -131,3 +141,63 @@ async def test_chains_without_a_usable_tip_send_no_request(
     cache = FeeHistoryTipCache(["http://a"], chain_id, legacy)
     assert await cache.get() is None
     assert node.calls == []
+
+
+# --- voltaire_feesPerGas --------------------------------------------------
+
+
+async def fees_per_gas(monkeypatch, gas_price, node_tip, sample, chain_id=1):
+    async def rpc(_nodes, method, *_a, **_k):
+        return {"result": hex(
+            gas_price if method == "eth_gasPrice" else node_tip)}
+
+    async def get():
+        return sample
+
+    monkeypatch.setattr(ee, "send_rpc_request_to_eth_client", rpc)
+    endpoint = ExecutionEndpoint.__new__(ExecutionEndpoint)
+    endpoint.chain_id = chain_id
+    endpoint.ethereum_node_urls = ["http://a"]
+    endpoint.bundle_manager = SimpleNamespace(
+        fee_history_tips=SimpleNamespace(get=get))
+    result = await endpoint._event_voltaire_feesPerGas(None)
+    return (
+        int(result["maxFeePerGas"], 16),
+        int(result["maxPriorityFeePerGas"], 16),
+    )
+
+
+def buffered(value: int) -> int:
+    return math.ceil(value * 1.2)
+
+
+@pytest.mark.asyncio
+async def test_fees_per_gas_without_fee_history_is_the_node_quote(monkeypatch):
+    assert await fees_per_gas(monkeypatch, 450_000_000, 8, None) == (
+        buffered(450_000_000), buffered(8))
+
+
+@pytest.mark.asyncio
+async def test_fees_per_gas_reports_the_larger_tip(monkeypatch):
+    # The mainnet case: the node quotes 8 wei, blocks paid 0.5 gwei. The
+    # fee cap grows with the tip, so it stays above maxPriorityFeePerGas.
+    sample = SimpleNamespace(tip=500_000_000, latest_block=1)
+    max_fee, tip = await fees_per_gas(monkeypatch, 450_000_000, 8, sample)
+    assert tip == buffered(500_000_000)
+    assert max_fee == buffered(450_000_000 + 500_000_000 - 8)
+    assert max_fee > tip
+
+
+@pytest.mark.asyncio
+async def test_fees_per_gas_keeps_a_node_quote_above_the_history(monkeypatch):
+    sample = SimpleNamespace(tip=5, latest_block=1)
+    assert await fees_per_gas(monkeypatch, 450_000_000, 8, sample) == (
+        buffered(450_000_000), buffered(8))
+
+
+@pytest.mark.asyncio
+async def test_fees_per_gas_on_arbitrum_reports_no_tip(monkeypatch):
+    sample = SimpleNamespace(tip=500_000_000, latest_block=1)
+    assert await fees_per_gas(
+        monkeypatch, 10_000_000, 0, sample, chain_id=42161,
+    ) == (buffered(10_000_000), 0)
