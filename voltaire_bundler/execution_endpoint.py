@@ -785,21 +785,44 @@ class ExecutionEndpoint(Endpoint):
             )
             tasks_arr.append(max_priority_fee_per_gas_op)
 
-        tasks: Any = await asyncio.gather(*tasks_arr)
+        # Tip that recent blocks actually paid (eth_feeHistory), from the
+        # cache shared with the bundle sender. Never raises; None when
+        # the chain has no usable tip or the node did not answer.
+        fee_history_tip_op = self.bundle_manager.fee_history_tips.get()
 
-        max_fee_per_gas_hex = tasks[0]["result"]
+        *tasks, fee_history_tip = await asyncio.gather(
+            *tasks_arr, fee_history_tip_op)
+
+        max_fee_per_gas = int(tasks[0]["result"], 16)
 
         # HyperEVM and Arbitrum: eth_maxPriorityFeePerGas was skipped above,
         # so tasks only has one element; default the priority fee to 0.
         if skip_priority_fee:
             max_priority_fee_per_gas_with_buffer = "0x0"
         else:
-            max_priority_fee_per_gas_hex = tasks[1]["result"]
+            max_priority_fee_per_gas = int(tasks[1]["result"], 16)
+            # Report the larger of the node's quote and the tip recent
+            # blocks paid. The node's quote follows the cheapest
+            # transactions of each block, which on mainnet can be a few
+            # wei; a userop priced off it gives the bundler nothing to
+            # bid with when its bundle does not land at that tip.
+            if (
+                fee_history_tip is not None
+                and fee_history_tip.tip is not None
+                and fee_history_tip.tip > max_priority_fee_per_gas
+            ):
+                # eth_gasPrice is the base fee plus the node's own tip
+                # quote, so the fee cap has to grow by the same amount
+                # or it would not leave room for the larger tip (and
+                # could end up below maxPriorityFeePerGas).
+                max_fee_per_gas += (
+                    fee_history_tip.tip - max_priority_fee_per_gas)
+                max_priority_fee_per_gas = fee_history_tip.tip
             max_priority_fee_per_gas_with_buffer = hex(math.ceil(
-                int(max_priority_fee_per_gas_hex, 16) * 1.2))  # 20% buffer
+                max_priority_fee_per_gas * 1.2))  # 20% buffer
 
         max_fee_per_gas_with_buffer = hex(math.ceil(
-            int(max_fee_per_gas_hex, 16) * 1.2))  # 20% buffer
+            max_fee_per_gas * 1.2))  # 20% buffer
 
         return {
             "maxFeePerGas": max_fee_per_gas_with_buffer,

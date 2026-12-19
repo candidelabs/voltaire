@@ -83,6 +83,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from voltaire_bundler.gas.fee_history_tip import FeeHistoryTipCache
 from voltaire_bundler.utils.eth_client_utils import send_rpc_request_once
 
 
@@ -251,6 +252,19 @@ class GasPriceCache:
             is_legacy_mode or chain_id in _CHAINS_WITHOUT_PRIORITY_FEE
         )
         self._snapshot: GasPriceSnapshot | None = None
+        # Tips recent blocks actually paid (eth_feeHistory). A separate,
+        # on-demand cache, kept here so everything that reads fee values
+        # (userop fee check, bundle pricing, voltaire_feesPerGas) reaches
+        # it through the one object they already share, and so it asks
+        # the same nodes under the same trust assumption as the two fee
+        # calls above.
+        self.fee_history_tips = FeeHistoryTipCache(
+            ethereum_node_urls,
+            chain_id,
+            is_legacy_mode,
+            public_nodes=public_nodes,
+            fallback_node_urls=fallback_node_urls,
+        )
         self._stop = asyncio.Event()
         # Per-node log state (see _note_node_problem): consecutive problems,
         # when the current run of problems started, and when it was last

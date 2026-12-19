@@ -200,3 +200,67 @@ async def test_accepted_userop_logs_nothing(caplog):
             await gm.verify_gas_fees_and_get_price(user_op, 10)
 
     assert "gas-fee rejection" not in caplog.text
+
+
+# ------------------------------------------- lower of the two tip quotes
+
+
+def _patched_fee_history(gm: GasManagerV7V8V9, conservative_tip: int | None):
+    from types import SimpleNamespace
+    return patch.object(
+        gm.gas_price_cache.fee_history_tips, "get",
+        new_callable=AsyncMock,
+        return_value=SimpleNamespace(
+            conservative_tip=conservative_tip, tip=None, latest_block=1),
+    )
+
+
+@pytest.mark.asyncio
+async def test_userop_only_has_to_cover_the_lower_tip_quote():
+    """The OP Mainnet shape: the node's 0.9 gwei tip suggestion makes up
+    most of its 1 gwei gas price, while blocks take a 1,000 wei tip. A
+    userop priced at that market is rejected against the node's quote
+    and accepted against the lower one."""
+    gm = _make_gas_manager(chain_id=10)
+    node_tip = 900_000_000
+    base_fee = BLOCK_GAS_PRICE - node_tip
+    user_op = _make_user_operation(
+        max_fee_per_gas=base_fee + 1000, max_priority_fee_per_gas=1000)
+
+    with _patched_snapshot(gm, node_tip):
+        with pytest.raises(ValidationException):
+            await gm.verify_gas_fees_and_get_price(user_op, 10)
+        with _patched_fee_history(gm, 1000):
+            await gm.verify_gas_fees_and_get_price(user_op, 10)
+            # Still a real check: a userop below base fee + lower tip
+            # (less the tolerance) is rejected.
+            too_low = _make_user_operation(
+                max_fee_per_gas=base_fee, max_priority_fee_per_gas=0)
+            await gm.verify_gas_fees_and_get_price(too_low, 10)  # in tolerance
+            far_too_low = _make_user_operation(
+                max_fee_per_gas=base_fee * 8 // 10,
+                max_priority_fee_per_gas=0)
+            with pytest.raises(ValidationException):
+                await gm.verify_gas_fees_and_get_price(far_too_low, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conservative_tip", [10**12, None])
+async def test_fee_history_never_raises_the_requirement(conservative_tip):
+    """A higher eth_feeHistory tip (mainnet) or one with no data leaves
+    the check exactly as it is against the node's quote."""
+    gm = _make_gas_manager(chain_id=1)
+    at_the_minimum = _make_user_operation(
+        max_fee_per_gas=BLOCK_GAS_PRICE * 9 // 10,
+        max_priority_fee_per_gas=BLOCK_GAS_PRICE)
+    just_below = _make_user_operation(
+        max_fee_per_gas=BLOCK_GAS_PRICE * 9 // 10 - 1,
+        max_priority_fee_per_gas=BLOCK_GAS_PRICE)
+    # A 0.2 gwei node tip on a 0.8 gwei base fee: the 10% tolerance
+    # puts the minimum at 0.9 gwei.
+    node_tip = 200_000_000
+    with _patched_snapshot(gm, node_tip), \
+            _patched_fee_history(gm, conservative_tip):
+        await gm.verify_gas_fees_and_get_price(at_the_minimum, 10)
+        with pytest.raises(ValidationException):
+            await gm.verify_gas_fees_and_get_price(just_below, 10)

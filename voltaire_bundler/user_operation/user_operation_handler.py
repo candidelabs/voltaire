@@ -430,14 +430,21 @@ class UserOperationHandler(ABC):
             dict(),
         )
         if user_operation_hash in user_operation_hashs_to_verified_user_operation:
+            user_operation = user_operation_hashs_to_verified_user_operation[
+                user_operation_hash
+            ].user_operation
             user_operation_by_hash_json = {
-                "userOperation": user_operation_hashs_to_verified_user_operation[
-                    user_operation_hash
-                ].user_operation.get_user_operation_json(),
+                "userOperation": user_operation.get_user_operation_json(),
                 "entryPoint": entrypoint,
                 "blockNumber": None,
                 "blockHash": None,
-                "transactionHash": None,
+                # None for an op that was never bundled. An op that is
+                # back in the mempool between two bundle attempts keeps
+                # the hash of its last bundle tx, which is still sitting
+                # in the pools: reporting None there made a polling
+                # client see the hash appear and vanish every round.
+                "transactionHash":
+                    user_operation.attempted_bundle_transaction_hash,
             }
             return user_operation_by_hash_json
         else:
