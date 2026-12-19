@@ -251,7 +251,7 @@ class Harness:
         assert method == "eth_getTransactionCount"
         return {"result": hex(self.nonce)}
 
-    async def _broadcast(self, raw_transaction):
+    async def _broadcast(self, raw_transaction, is_rebroadcast=False):
         self.raw.append(raw_transaction)
         if self.manager.is_legacy_mode:
             # Legacy tx: rlp([nonce, gasPrice, gas, to, value, data, v, r, s])

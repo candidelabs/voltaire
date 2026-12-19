@@ -1100,11 +1100,19 @@ class BundlerManager:
                 (bundler_address, bundler_private_key)
             )
         else:
-            result = await self.broadcast_raw_transaction(raw_transaction)
+            result = await self.broadcast_raw_transaction(
+                raw_transaction, is_rebroadcast=is_rebroadcast)
 
         if "error" in result:
             if "message" in result["error"]:
-                logging.error("Failed to send bundle." + str(result["error"]))
+                # "Already known" for the tx that is already pending is
+                # the expected answer to a re-broadcast, not a failure.
+                if not (
+                    is_rebroadcast
+                    and _is_tx_pool_stuck_error(result["error"])
+                ):
+                    logging.error(
+                        "Failed to send bundle." + str(result["error"]))
                 # ErrInvalidSender is returned if the transaction
                 # contains an invalid signature.
                 if "invalid sender" in result["error"]["message"]:
@@ -1275,7 +1283,9 @@ class BundlerManager:
                     user_operation.paymaster_address_lowercase,
                 )
 
-    async def broadcast_raw_transaction(self, raw_transaction: str) -> dict:
+    async def broadcast_raw_transaction(
+        self, raw_transaction: str, is_rebroadcast: bool = False
+    ) -> dict:
         """eth_sendRawTransaction fan-out across every bundle node.
 
         Sends the same signed tx to all ``bundle_node_urls`` in parallel
@@ -1312,7 +1322,12 @@ class BundlerManager:
         A single configured node skips the fan-out entirely and keeps the
         retrying call; the only difference there is the repeat-accept
         rule above, applied to that one node.
+
+        ``is_rebroadcast`` says the caller is re-sending the tx already
+        pending, so "no node accepted it fresh" is the expected outcome
+        and is logged at INFO instead of WARNING. The result is the same.
         """
+        not_fresh_log = logging.info if is_rebroadcast else logging.warning
         nodes = self.bundle_node_urls
         tx_id = _raw_tx_id(raw_transaction)
 
@@ -1440,7 +1455,7 @@ class BundlerManager:
                         str(node_index_by_task[t] + 1) for t in pending)
                     self._supervise_stragglers(
                         pending, node_index_by_task, tx_id)
-                    logging.warning(
+                    not_fresh_log(
                         "bundle tx broadcast: no node accepted the tx "
                         f"fresh; {summary()}; "
                         f"still awaiting node(s) {waiting_on}"
@@ -1453,7 +1468,7 @@ class BundlerManager:
             logging.info(f"bundle tx broadcast: {summary()}")
             return {"result": buckets["accepted"][0][1]}
         if buckets["stuck"] or buckets["repeat"]:
-            logging.warning(
+            not_fresh_log(
                 f"bundle tx broadcast: no node accepted the tx fresh; {summary()}"
             )
             if buckets["stuck"]:
