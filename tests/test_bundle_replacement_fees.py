@@ -191,6 +191,10 @@ class Harness:
         # What eth_feeHistory shows: None = unavailable, else
         # (conservative tip recent blocks paid, latest block number).
         self.fee_history: tuple[int, int] | None = None
+        # What eth_blockNumber returns: "sample" = the fee-history
+        # sample's block (a perfectly fresh sample), None = the read
+        # fails, else that block number.
+        self.chain_head: int | str | None = "sample"
         self.sent: list[dict] = []
         self.raw: list[str] = []
 
@@ -221,6 +225,7 @@ class Harness:
         manager.user_operations_to_monitor_v9 = {}
         manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
         manager.fee_history_tips = SimpleNamespace(get=self._fee_history)
+        manager._read_chain_head = self._chain_head
         manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
         manager.create_bundle_calldata_and_estimate_gas = self._calldata
         manager.bundle_transaction_gas = lambda gas: gas
@@ -236,6 +241,7 @@ class Harness:
         self.manager = manager
         self.ops = [SimpleNamespace(
             user_operation_hash="0x" + "a7" * 32,
+            max_fee_per_gas=10**12,
             max_priority_fee_per_gas=2,
             sender_address="0x" + "aa" * 20,
             factory_address_lowercase=None,
@@ -243,6 +249,7 @@ class Harness:
         )]
         self.ops_v9 = [SimpleNamespace(
             user_operation_hash="0x" + "a9" * 32,
+            max_fee_per_gas=10**12,
             max_priority_fee_per_gas=2,
             sender_address="0x" + "bb" * 20,
             factory_address_lowercase=None,
@@ -263,6 +270,11 @@ class Harness:
         # sender must not bid it.
         return SimpleNamespace(
             conservative_tip=tip, tip=tip * 1000, latest_block=latest_block)
+
+    async def _chain_head(self):
+        if self.chain_head == "sample":
+            return None if self.fee_history is None else self.fee_history[1]
+        return self.chain_head
 
     async def _calldata(self, *_a):
         return self.call_data, 500_000, None, []
@@ -897,3 +909,73 @@ async def test_block_count_restarts_at_a_new_nonce(harness):
     harness.nonce = 8
     await harness.send()
     assert harness.fees()[-1] == (quoted(100_000), 3)
+
+
+@pytest.mark.asyncio
+async def test_block_count_starts_at_the_head_read_at_send_time(harness):
+    # The cached eth_feeHistory sample is 5 blocks behind when the tx
+    # is first sent. Counting from it would see 6 blocks pending one
+    # block later and move to the higher quote at once.
+    harness.fee_history = (1000, 95)
+    harness.chain_head = 100
+    await harness.send()
+    harness.fee_history = (1000, 101)
+    await harness.send()
+    assert len(set(harness.raw)) == 1
+    harness.fee_history = (1000, 100 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
+    await harness.send()
+    assert harness.fees()[-1][1] == quoted(1000)
+
+
+@pytest.mark.asyncio
+async def test_failed_head_read_starts_the_count_at_the_next_send(harness):
+    harness.fee_history = (1000, 100)
+    harness.chain_head = None
+    await harness.send()
+    harness.fee_history = (1000, 110)
+    harness.chain_head = 110        # the read works again: count from here
+    await harness.send()
+    assert len(set(harness.raw)) == 1
+    harness.fee_history = (1000, 110 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
+    await harness.send()
+    assert harness.fees()[-1][1] == quoted(1000)
+
+
+@pytest.mark.asyncio
+async def test_first_send_without_a_second_quote_reads_no_chain_head(harness):
+    async def must_not_be_called():
+        raise AssertionError("eth_blockNumber read with nothing to count")
+    harness.manager._read_chain_head = must_not_be_called
+    await harness.send()
+    await harness.send()
+    assert harness.fees() == [(quoted(100_000), 3)] * 2
+
+
+@pytest.mark.asyncio
+async def test_user_operation_tip_is_what_its_fee_cap_leaves_above_base_fee(
+        harness):
+    # maxPriorityFeePerGas equal to a maxFeePerGas that barely clears
+    # the base fee (gas price 100,000 less the node's 2 wei tip): the
+    # userop funds a 10 wei tip, not 100,008, so the 1 gwei market tip
+    # is held to the subsidy ceiling.
+    harness.ops[0].max_fee_per_gas = 99_998 + 10
+    harness.ops[0].max_priority_fee_per_gas = 99_998 + 10
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=10**9)
+    assert harness.fees()[2][1] == quoted(100_000)
+
+
+@pytest.mark.asyncio
+async def test_lowest_funded_tip_in_the_bundle_decides(harness):
+    harness.ops[0].max_priority_fee_per_gas = 2 * 10**9
+    harness.ops.append(SimpleNamespace(
+        user_operation_hash="0x" + "a8" * 32,
+        max_fee_per_gas=10**12,
+        max_priority_fee_per_gas=5,
+        sender_address="0x" + "cc" * 20,
+        factory_address_lowercase=None,
+        paymaster_address_lowercase=None,
+    ))
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=10**9)
+    assert harness.fees()[2][1] == quoted(100_000)
