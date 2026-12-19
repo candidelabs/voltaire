@@ -1,0 +1,133 @@
+"""eth_feeHistory tip: parsing and the on-demand cache."""
+from __future__ import annotations
+
+import pytest
+
+import voltaire_bundler.gas.fee_history_tip as fht
+from voltaire_bundler.gas.fee_history_tip import (
+    FeeHistoryTipCache,
+    parse_fee_history,
+)
+
+
+def fee_history(tips: list[int], ratios: list[float] | None = None,
+                oldest: int = 100) -> dict:
+    return {
+        "oldestBlock": hex(oldest),
+        "baseFeePerGas": ["0x1"] * (len(tips) + 1),
+        "gasUsedRatio": ratios if ratios is not None else [0.5] * len(tips),
+        "reward": [[hex(tip)] for tip in tips],
+    }
+
+
+def test_tip_is_the_median_across_blocks():
+    # One block of near-zero tips and one spike do not set the value.
+    tip, latest = parse_fee_history(fee_history([7, 1000, 1200, 900, 10**12]))
+    assert tip == 1000
+    assert latest == 104
+
+
+def test_empty_blocks_are_left_out_of_the_median():
+    tip, latest = parse_fee_history(
+        fee_history([0, 0, 0, 800, 1000], [0, 0, 0, 0.4, 0.9]))
+    assert tip == 800
+    assert latest == 104
+
+
+def test_all_blocks_empty_gives_zero():
+    assert parse_fee_history(fee_history([0, 0], [0, 0])) == (0, 101)
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    {},
+    {"oldestBlock": "0x1", "gasUsedRatio": [0.5]},              # no reward
+    {"oldestBlock": "0x1", "gasUsedRatio": [0.5], "reward": []},
+    {"oldestBlock": "0x1", "gasUsedRatio": [], "reward": []},
+    {"oldestBlock": "zz", "gasUsedRatio": [0.5], "reward": [["0x1"]]},
+    {"oldestBlock": "0x1", "gasUsedRatio": [0.5], "reward": [[]]},
+])
+def test_malformed_response_is_rejected(bad):
+    with pytest.raises(ValueError):
+        parse_fee_history(bad)
+
+
+class Node:
+    """Stub for send_rpc_request_once: answers from ``results`` in order
+    (an Exception instance is raised) and records every call."""
+
+    def __init__(self, monkeypatch, *results):
+        self.results = list(results)
+        self.calls: list[tuple] = []
+        monkeypatch.setattr(fht, "send_rpc_request_once", self)
+
+    async def __call__(self, node_url, method, params=None):
+        self.calls.append((node_url, method, params))
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+@pytest.mark.asyncio
+async def test_cache_fetches_once_per_validity_period(monkeypatch):
+    node = Node(monkeypatch, fee_history([1000] * 3))
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=60)
+    first = await cache.get()
+    second = await cache.get()
+    assert first is second
+    assert (first.tip, first.latest_block) == (1000, 102)
+    assert node.calls == [("http://a", "eth_feeHistory", ["0xa", "latest", [50]])]
+
+
+@pytest.mark.asyncio
+async def test_cache_refetches_after_the_validity_period(monkeypatch):
+    node = Node(monkeypatch, fee_history([1000]), fee_history([2000]))
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=60)
+    await cache.get()
+    clock = fht.time.monotonic()
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock + 61)
+    assert (await cache.get()).tip == 2000
+    assert len(node.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_failing_node_falls_through_to_the_next(monkeypatch):
+    node = Node(monkeypatch, RuntimeError("down"), fee_history([1000]))
+    cache = FeeHistoryTipCache(["http://a", "http://b"], 1, False)
+    assert (await cache.get()).tip == 1000
+    assert [call[0] for call in node.calls] == ["http://a", "http://b"]
+
+
+@pytest.mark.asyncio
+async def test_failure_gives_none_and_is_not_retried_at_once(monkeypatch):
+    node = Node(monkeypatch, RuntimeError("no such method"))
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=60)
+    assert await cache.get() is None
+    assert await cache.get() is None
+    assert len(node.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_failure_serves_a_recent_sample_then_none(monkeypatch):
+    Node(monkeypatch, fee_history([1000]),
+         RuntimeError("down"), RuntimeError("down"))
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=5)
+    await cache.get()
+    clock = fht.time.monotonic()
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock + 10)
+    assert (await cache.get()).tip == 1000     # 10s old: still served
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock + 120)
+    assert await cache.get() is None           # too old to trust
+
+
+@pytest.mark.parametrize("chain_id,legacy", [
+    (999, False), (998, False), (42161, False), (421614, False), (1, True),
+])
+@pytest.mark.asyncio
+async def test_chains_without_a_usable_tip_send_no_request(
+        monkeypatch, chain_id, legacy):
+    node = Node(monkeypatch)
+    cache = FeeHistoryTipCache(["http://a"], chain_id, legacy)
+    assert await cache.get() is None
+    assert node.calls == []
