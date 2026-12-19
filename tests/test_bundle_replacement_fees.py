@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -191,10 +192,9 @@ class Harness:
         # What eth_feeHistory shows: None = unavailable, else
         # (conservative tip recent blocks paid, latest block number).
         self.fee_history: tuple[int, int] | None = None
-        # What eth_blockNumber returns: "sample" = the fee-history
-        # sample's block (a perfectly fresh sample), None = the read
-        # fails, else that block number.
-        self.chain_head: int | str | None = "sample"
+        # When that sample was fetched (time.monotonic()); None = just
+        # now, i.e. a fresh fetch on every send.
+        self.fee_history_fetched_at: float | None = None
         self.sent: list[dict] = []
         self.raw: list[str] = []
 
@@ -225,7 +225,6 @@ class Harness:
         manager.user_operations_to_monitor_v9 = {}
         manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
         manager.fee_history_tips = SimpleNamespace(get=self._fee_history)
-        manager._read_chain_head = self._chain_head
         manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
         manager.create_bundle_calldata_and_estimate_gas = self._calldata
         manager.bundle_transaction_gas = lambda gas: gas
@@ -268,13 +267,12 @@ class Harness:
         tip, latest_block = self.fee_history
         # The typical tip (quoted to users) is far higher; the bundle
         # sender must not bid it.
+        fetched_at = self.fee_history_fetched_at
+        if fetched_at is None:
+            fetched_at = time.monotonic()
         return SimpleNamespace(
-            conservative_tip=tip, tip=tip * 1000, latest_block=latest_block)
-
-    async def _chain_head(self):
-        if self.chain_head == "sample":
-            return None if self.fee_history is None else self.fee_history[1]
-        return self.chain_head
+            conservative_tip=tip, tip=tip * 1000, latest_block=latest_block,
+            fetched_at_monotonic=fetched_at)
 
     async def _calldata(self, *_a):
         return self.call_data, 500_000, None, []
@@ -789,16 +787,8 @@ async def test_no_data_in_the_fee_history_keeps_the_node_quote(harness):
 
 async def _no_data():
     # Every sampled block was empty.
-    return SimpleNamespace(conservative_tip=None, tip=None, latest_block=100)
-
-
-@pytest.mark.asyncio
-async def test_block_count_starts_at_the_first_send(harness):
-    harness.fee_history = (1000, 100)
-    await harness.send()
-    harness.fee_history = (1000, 100 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
-    await harness.send()
-    assert harness.fees()[1][1] == quoted(1000)
+    return SimpleNamespace(conservative_tip=None, tip=None, latest_block=100,
+                           fetched_at_monotonic=time.monotonic())
 
 
 @pytest.mark.asyncio
@@ -912,43 +902,24 @@ async def test_block_count_restarts_at_a_new_nonce(harness):
 
 
 @pytest.mark.asyncio
-async def test_block_count_starts_at_the_head_read_at_send_time(harness):
-    # The cached eth_feeHistory sample is 5 blocks behind when the tx
-    # is first sent. Counting from it would see 6 blocks pending one
-    # block later and move to the higher quote at once.
+async def test_block_count_ignores_a_sample_fetched_before_the_send(harness):
+    # The cached sample predates the tx (still being served after a
+    # failed refresh) and is 5 blocks behind. Counting from it would
+    # see the tx as pending for blocks that landed before it was sent.
     harness.fee_history = (1000, 95)
-    harness.chain_head = 100
+    harness.fee_history_fetched_at = time.monotonic() - 30
     await harness.send()
-    harness.fee_history = (1000, 101)
     await harness.send()
-    assert len(set(harness.raw)) == 1
-    harness.fee_history = (1000, 100 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
-    await harness.send()
-    assert harness.fees()[-1][1] == quoted(1000)
-
-
-@pytest.mark.asyncio
-async def test_failed_head_read_starts_the_count_at_the_next_send(harness):
-    harness.fee_history = (1000, 100)
-    harness.chain_head = None
-    await harness.send()
-    harness.fee_history = (1000, 110)
-    harness.chain_head = 110        # the read works again: count from here
+    harness.fee_history = (1000, 101)   # still the old fetch time
     await harness.send()
     assert len(set(harness.raw)) == 1
-    harness.fee_history = (1000, 110 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
+    # A sample fetched after the send starts the count, at its own head.
+    harness.fee_history_fetched_at = None
+    await harness.send()
+    assert len(set(harness.raw)) == 1
+    harness.fee_history = (1000, 101 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
     await harness.send()
     assert harness.fees()[-1][1] == quoted(1000)
-
-
-@pytest.mark.asyncio
-async def test_first_send_without_a_second_quote_reads_no_chain_head(harness):
-    async def must_not_be_called():
-        raise AssertionError("eth_blockNumber read with nothing to count")
-    harness.manager._read_chain_head = must_not_be_called
-    await harness.send()
-    await harness.send()
-    assert harness.fees() == [(quoted(100_000), 3)] * 2
 
 
 @pytest.mark.asyncio
