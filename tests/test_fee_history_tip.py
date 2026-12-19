@@ -130,6 +130,45 @@ async def test_failure_gives_none_and_is_not_retried_at_once(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_retry_gate_counts_from_the_end_of_a_slow_failure(monkeypatch):
+    """A failed fetch that took longer than the validity period (nodes
+    running into their deadlines) must still hold the next one back."""
+    clock = [1000.0]
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    async def slow_failure(node_url, method, params=None):
+        calls.append(node_url)
+        clock[0] += 6           # longer than the 5 s validity
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(fht, "send_rpc_request_once", slow_failure)
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=5)
+    assert await cache.get() is None
+    assert await cache.get() is None    # a reader that waited on the lock
+    assert len(calls) == 1
+    clock[0] += 5                       # one validity period after the end
+    assert await cache.get() is None
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_success_clears_the_retry_gate(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock[0])
+    node = Node(monkeypatch, RuntimeError("down"),
+                fee_history([1000]), fee_history([2000]))
+    cache = FeeHistoryTipCache(["http://a"], 1, False, validity_seconds=5)
+    assert await cache.get() is None
+    clock[0] += 5
+    assert (await cache.get()).tip == 1000
+    # Just past validity: fetched again, not held back by the old failure.
+    clock[0] += 5.1
+    assert (await cache.get()).tip == 2000
+    assert len(node.calls) == 3
+
+
+@pytest.mark.asyncio
 async def test_failure_serves_a_recent_sample_then_none(monkeypatch):
     Node(monkeypatch, fee_history([1000]),
          RuntimeError("down"), RuntimeError("down"))

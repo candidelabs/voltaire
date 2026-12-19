@@ -199,10 +199,14 @@ class FeeHistoryTipCache:
         # One fetch at a time; readers that arrive meanwhile wait for it
         # and then find a fresh sample.
         self._lock = asyncio.Lock()
-        # When the last fetch was started. A failed fetch is not retried
-        # until ``validity_seconds`` later, so a node without
-        # eth_feeHistory is asked at that cadence and not per request.
-        self._last_attempt_monotonic: float | None = None
+        # When the last failed fetch FINISHED; None after a success. A
+        # failed fetch is not retried until ``validity_seconds`` later,
+        # so a node without eth_feeHistory is asked at that cadence and
+        # not per request. Measured from the end, not the start: a
+        # failure can take longer than the validity period (several
+        # nodes, each running into its deadline), and a reader that
+        # waited on the lock through it must not start another one.
+        self._last_failure_monotonic: float | None = None
         # Consecutive failed fetches; drives the log-on-state-change below.
         self._failures = 0
 
@@ -235,17 +239,17 @@ class FeeHistoryTipCache:
             sample = self._fresh()
             if sample is not None:
                 return sample
-            now = time.monotonic()
             if (
-                self._last_attempt_monotonic is not None
-                and now - self._last_attempt_monotonic < self._validity
+                self._last_failure_monotonic is not None
+                and time.monotonic() - self._last_failure_monotonic
+                < self._validity
             ):
                 # The last fetch failed moments ago; do not hammer.
                 return self._usable_after_failure()
-            self._last_attempt_monotonic = now
             try:
                 conservative_tip, tip, latest_block = await self._fetch()
             except Exception as exc:
+                self._last_failure_monotonic = time.monotonic()
                 self._failures += 1
                 if self._failures == 1:
                     # %r: str() of a TimeoutError is empty.
@@ -261,6 +265,7 @@ class FeeHistoryTipCache:
                     self._failures,
                 )
                 self._failures = 0
+            self._last_failure_monotonic = None
             self._sample = FeeHistoryTip(
                 tip=tip,
                 conservative_tip=conservative_tip,
