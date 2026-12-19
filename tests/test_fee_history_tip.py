@@ -143,6 +143,75 @@ async def test_chains_without_a_usable_tip_send_no_request(
     assert node.calls == []
 
 
+# --- public nodes (--gas_price_node_url) ----------------------------------
+
+
+def public_cache(nodes, fallback=("http://paid",), validity_seconds=60):
+    return FeeHistoryTipCache(
+        list(nodes), 1, False, validity_seconds=validity_seconds,
+        public_nodes=True, fallback_node_urls=list(fallback))
+
+
+@pytest.mark.asyncio
+async def test_public_nodes_need_two_answers_and_the_lower_tip_wins(
+        monkeypatch):
+    node = Node(monkeypatch,
+                fee_history([10**12], oldest=500),   # inflated
+                fee_history([1000], oldest=100))
+    sample = await public_cache(["http://a", "http://b", "http://c"]).get()
+    assert (sample.tip, sample.latest_block) == (1000, 100)
+    # The paid node was not asked.
+    assert [call[0] for call in node.calls] == ["http://a", "http://b"]
+
+
+@pytest.mark.asyncio
+async def test_public_fetch_starts_from_the_next_node_each_time(monkeypatch):
+    node = Node(monkeypatch, *[fee_history([1000])] * 4)
+    cache = public_cache(["http://a", "http://b", "http://c"])
+    await cache.get()
+    clock = fht.time.monotonic()
+    monkeypatch.setattr(fht.time, "monotonic", lambda: clock + 61)
+    await cache.get()
+    assert [call[0] for call in node.calls] == [
+        "http://a", "http://b", "http://b", "http://c"]
+
+
+@pytest.mark.asyncio
+async def test_failing_public_node_is_skipped_for_the_next_one(monkeypatch):
+    node = Node(monkeypatch, RuntimeError("429"),
+                fee_history([1000]), fee_history([1200]))
+    sample = await public_cache(["http://a", "http://b", "http://c"]).get()
+    assert sample.tip == 1000
+    assert [call[0] for call in node.calls] == [
+        "http://a", "http://b", "http://c"]
+
+
+@pytest.mark.asyncio
+async def test_single_public_answer_is_replaced_by_the_trusted_node(
+        monkeypatch):
+    node = Node(monkeypatch, fee_history([10**12]), RuntimeError("down"),
+                fee_history([1000]))
+    sample = await public_cache(["http://a", "http://b"]).get()
+    assert sample.tip == 1000
+    assert [call[0] for call in node.calls] == [
+        "http://a", "http://b", "http://paid"]
+
+
+@pytest.mark.asyncio
+async def test_one_configured_public_node_always_asks_the_trusted_node(
+        monkeypatch):
+    node = Node(monkeypatch, fee_history([10**12]), fee_history([1000]))
+    assert (await public_cache(["http://a"]).get()).tip == 1000
+    assert [call[0] for call in node.calls] == ["http://a", "http://paid"]
+
+
+@pytest.mark.asyncio
+async def test_public_and_trusted_nodes_all_failing_gives_none(monkeypatch):
+    Node(monkeypatch, RuntimeError("a"), RuntimeError("b"),
+         RuntimeError("paid"))
+    assert await public_cache(["http://a", "http://b"]).get() is None
+
+
 # --- voltaire_feesPerGas --------------------------------------------------
 
 

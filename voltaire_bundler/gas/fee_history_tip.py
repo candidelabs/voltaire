@@ -27,6 +27,22 @@ in the background, so a bundler whose bundles land at the node's quote
 and whose users do not call ``voltaire_feesPerGas`` never sends this RPC.
 Every failure is soft: ``get`` returns None (or a recent earlier sample)
 and the callers carry on with the node's quote.
+
+Public-node mode (``--gas_price_node_url``): the request goes to the
+same untrusted public endpoints as the gas-price cache, so the paid
+provider is spared it. A public node's answer is never used alone: each
+fetch asks two different nodes (the starting node rotates per fetch) and
+takes the LOWER of the two tips. The figure only ever raises a tip above
+the node's quote, so the worst a wrong or hostile node can then do is
+lower it back towards that quote; pushing it up, which would cost the
+bundler and every user of ``voltaire_feesPerGas``, takes two nodes
+agreeing. Honest nodes at the same block return identical values, and a
+block apart on a fast chain they differ by a few percent. When fewer
+than two public nodes answer (or only one is configured) the bundler's
+own trusted nodes are asked instead, and their answer is used as is.
+The gas-price cache's outlier clamp is not reused here because it
+compares against the previous sample, and this cache is fetched on
+demand: the previous sample can be hours old.
 """
 from __future__ import annotations
 
@@ -116,8 +132,18 @@ class FeeHistoryTipCache:
         chain_id: int,
         is_legacy_mode: bool,
         validity_seconds: float = DEFAULT_VALIDITY_SECONDS,
+        public_nodes: bool = False,
+        fallback_node_urls: list[str] | None = None,
     ):
+        """``public_nodes`` marks ``ethereum_node_urls`` as untrusted
+        public endpoints, and ``fallback_node_urls`` are the trusted
+        nodes asked when fewer than two of those answer. Same meaning as
+        on GasPriceCache; see the module docstring."""
         self._ethereum_node_urls = ethereum_node_urls
+        self._public_nodes = public_nodes
+        self._fallback_node_urls = list(fallback_node_urls or [])
+        # Index of the public node the next fetch starts from.
+        self._next_start = 0
         self._validity = validity_seconds
         # Legacy transactions carry no tip at all.
         self.enabled = not (
@@ -196,23 +222,69 @@ class FeeHistoryTipCache:
             )
             return self._sample
 
-    async def _fetch(self) -> tuple[int, int]:
-        """Ask the nodes one at a time, primary first, each under its
-        own deadline. Raises the last node's error if all of them fail."""
+    async def _ask(self, node_url: str) -> tuple[int, int]:
+        """One node's ``(tip, latest_block)``, under the per-node
+        deadline."""
+        result = await asyncio.wait_for(
+            send_rpc_request_once(
+                node_url,
+                "eth_feeHistory",
+                [hex(_BLOCK_COUNT), "latest", [_REWARD_PERCENTILE]],
+            ),
+            timeout=_PER_NODE_TIMEOUT_SECONDS,
+        )
+        return parse_fee_history(result)
+
+    async def _first_answer(self, node_urls: list[str]) -> tuple[int, int]:
+        """Ask trusted nodes one at a time, primary first. Raises the
+        last node's error if all of them fail."""
         last_exc: Exception | None = None
-        for node_url in self._ethereum_node_urls:
+        for node_url in node_urls:
             try:
-                result = await asyncio.wait_for(
-                    send_rpc_request_once(
-                        node_url,
-                        "eth_feeHistory",
-                        [hex(_BLOCK_COUNT), "latest", [_REWARD_PERCENTILE]],
-                    ),
-                    timeout=_PER_NODE_TIMEOUT_SECONDS,
-                )
-                return parse_fee_history(result)
+                return await self._ask(node_url)
             except Exception as exc:
                 last_exc = exc
         if last_exc is None:
             raise ValueError("no ethereum node URL configured")
         raise last_exc
+
+    async def _fetch(self) -> tuple[int, int]:
+        if not self._public_nodes:
+            return await self._first_answer(self._ethereum_node_urls)
+
+        # Public nodes: two answers from two different nodes, starting
+        # one position further along the list on every fetch so the
+        # load is spread and no single node is always one of the two.
+        count = len(self._ethereum_node_urls)
+        start = self._next_start % count
+        self._next_start = start + 1
+        order = (
+            self._ethereum_node_urls[start:] + self._ethereum_node_urls[:start]
+        )
+        answers: list[tuple[int, int]] = []
+        last_exc: Exception | None = None
+        for node_url in order:
+            try:
+                answers.append(await self._ask(node_url))
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if len(answers) == 2:
+                # Lower tip (see the module docstring), and the lower
+                # block number to go with it: a node claiming a block
+                # far ahead must not be able to set the head the bundle
+                # sender counts pending blocks from.
+                return (
+                    min(answers[0][0], answers[1][0]),
+                    min(answers[0][1], answers[1][1]),
+                )
+        # A single public answer is not used alone; the trusted nodes
+        # decide instead.
+        if self._fallback_node_urls:
+            return await self._first_answer(self._fallback_node_urls)
+        if last_exc is not None:
+            raise last_exc
+        raise ValueError(
+            "eth_feeHistory: fewer than two public nodes answered and no "
+            "trusted node is configured to confirm the value"
+        )

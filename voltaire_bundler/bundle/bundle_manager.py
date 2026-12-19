@@ -503,9 +503,17 @@ class BundlerManager:
         self.gas_price_cache = gas_price_cache
         # Tips recent blocks actually paid (eth_feeHistory), fetched on
         # demand. Also read by voltaire_feesPerGas in ExecutionEndpoint,
-        # so both share one cached sample.
+        # so both share one cached sample. Asks the same nodes as the
+        # gas-price cache: the public list when --gas_price_node_url is
+        # set (with the bundler's own nodes as the trusted fallback),
+        # otherwise the bundler's own nodes.
         self.fee_history_tips = FeeHistoryTipCache(
-            ethereum_node_urls, chain_id, is_legacy_mode)
+            gas_price_cache.node_urls,
+            chain_id,
+            is_legacy_mode,
+            public_nodes=gas_price_cache.public_nodes,
+            fallback_node_urls=gas_price_cache.fallback_node_urls,
+        )
         # Ceiling on a bundle tx's tip, as a multiple of the tip sent at
         # normal price; 0 = no ceiling. See bundle_tip_cap.
         self.bundle_tip_cap_multiplier = bundle_tip_cap_multiplier

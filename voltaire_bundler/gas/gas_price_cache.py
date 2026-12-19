@@ -265,6 +265,21 @@ class GasPriceCache:
         self._refresh_failure_logged_at = 0.0
         self._stale_escalated = False
 
+    # ----------------------------------------------------------- node config
+    # Read by FeeHistoryTipCache so eth_feeHistory goes to the same nodes,
+    # under the same trust assumption, as the two fee calls made here.
+    @property
+    def node_urls(self) -> list[str]:
+        return self._ethereum_node_urls
+
+    @property
+    def public_nodes(self) -> bool:
+        return self._public_nodes
+
+    @property
+    def fallback_node_urls(self) -> list[str]:
+        return self._fallback_node_urls
+
     # ------------------------------------------------------------------ read
     async def get_snapshot(self) -> GasPriceSnapshot:
         """Return the most recent fee snapshot.
