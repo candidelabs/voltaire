@@ -8,19 +8,20 @@ node quotes single-digit-wei tips that no builder picks a public
 transaction up for. A bundle tx priced off that quote can sit pending
 until the userops in it expire.
 
-``eth_feeHistory`` reports, per block, the tip at a chosen percentile of
-the gas used. The 50th percentile is what half of the included gas paid
-at least, which a handful of near-zero transactions cannot drag down.
-The value served here is the median of that figure over the last
-``_BLOCK_COUNT`` blocks, so one unusual block does not set it either.
+``eth_feeHistory`` reports, per block, the tip at chosen percentiles of
+the gas used, which a handful of near-zero transactions cannot drag
+down. Two percentiles are served, each as the median of that figure over
+the last ``_BLOCK_COUNT`` blocks, so one unusual block does not set them
+either:
 
-Used in two places:
-
-- ``voltaire_feesPerGas`` reports the larger of this and the node's
-  quote, so userops arrive carrying a tip that can land.
-- the bundle sender switches to it once a bundle tx has stayed pending
-  for a few blocks at the node's quote (see
-  ``BundlerManager._market_tip_for_pending_bundle``).
+- the typical tip (50th percentile): ``voltaire_feesPerGas`` reports the
+  larger of this and the node's quote, so userops arrive carrying a tip
+  that can land.
+- the conservative tip (25th percentile): the bundle sender switches to
+  it once a bundle tx has stayed pending for a few blocks at the node's
+  quote (see ``BundlerManager._market_tip_for_pending_bundle``). Users
+  are quoted the higher figure and the bundler bids the lower one first,
+  so it keeps the difference when the lower one lands.
 
 Fetched on demand and reused for ``validity_seconds``; nothing is polled
 in the background, so a bundler whose bundles land at the node's quote
@@ -61,8 +62,25 @@ from voltaire_bundler.utils.eth_client_utils import send_rpc_request_once
 # of minutes on a 12 s chain.
 _BLOCK_COUNT = 10
 
-# Percentile of each block's gas, by tip. See the module docstring.
-_REWARD_PERCENTILE = 50
+# Percentiles of each block's gas, by tip, requested in one call.
+#
+# The typical one is what half of the included gas paid at least, and is
+# what voltaire_feesPerGas reports: userops then carry a tip that lands
+# in an ordinary block.
+#
+# The conservative one is what the bundler itself bids for a bundle tx
+# that is stuck at the node's quote: the least that still got a quarter
+# of the gas in. Measured on mainnet (Dec 2026), minutes apart, it was
+# 0.001 gwei (geth's default builder minimum) and then 0.0003 gwei,
+# with the 50th steady at 0.01 gwei and the 10th at 3,000 wei (private
+# transactions, not a usable bid). So it moves, and can dip under what
+# every builder accepts; the 12.5% replacement steps and their ceiling
+# (--bundle_tip_cap_multiplier times this tip) take over from there.
+# The gap between the two percentiles is the bundler's margin when
+# userops were priced from voltaire_feesPerGas.
+_TYPICAL_PERCENTILE = 50
+_CONSERVATIVE_PERCENTILE = 25
+_PERCENTILES = [_CONSERVATIVE_PERCENTILE, _TYPICAL_PERCENTILE]
 
 # How long one sample is reused. The figure only changes when a block
 # lands, and it is a 10-block median, so a few seconds of age is nothing.
@@ -86,19 +104,27 @@ _CHAINS_WITHOUT_USABLE_TIP: frozenset[int] = frozenset(
 
 @dataclass(frozen=True)
 class FeeHistoryTip:
-    """One ``eth_feeHistory`` sample."""
-    # Median over the sampled non-empty blocks of the tip at the
-    # ``_REWARD_PERCENTILE`` percentile, in wei. 0 when every sampled
-    # block was empty.
+    """One ``eth_feeHistory`` sample. Both tips are the median, over the
+    sampled non-empty blocks, of the tip at one percentile of the block's
+    gas, in wei; 0 when every sampled block was empty."""
+    # At ``_TYPICAL_PERCENTILE``: reported by voltaire_feesPerGas.
     tip: int
+    # At ``_CONSERVATIVE_PERCENTILE``: bid by the bundle sender.
+    conservative_tip: int
     # Number of the newest block in the sample. The bundle sender counts
     # how many blocks a bundle tx has stayed pending with it.
     latest_block: int
     fetched_at_monotonic: float
 
 
-def parse_fee_history(result: Any) -> tuple[int, int]:
-    """``(tip, latest_block)`` from an ``eth_feeHistory`` result. Raises
+# What one node's answer parses to:
+# (conservative_tip, tip, latest_block).
+_Answer = tuple[int, int, int]
+
+
+def parse_fee_history(result: Any) -> _Answer:
+    """``(conservative_tip, tip, latest_block)`` from an
+    ``eth_feeHistory`` result requested with ``_PERCENTILES``. Raises
     ValueError on a response that does not have the expected shape, so
     the caller treats it as that node's failure."""
     try:
@@ -107,8 +133,8 @@ def parse_fee_history(result: Any) -> tuple[int, int]:
         rewards = result["reward"]
         if not gas_used_ratios or len(rewards) != len(gas_used_ratios):
             raise ValueError("reward and gasUsedRatio lengths differ")
-        tips = [
-            int(block_rewards[0], 16)
+        per_block = [
+            (int(block_rewards[0], 16), int(block_rewards[1], 16))
             for block_rewards, ratio in zip(rewards, gas_used_ratios)
             # An empty block has no transactions to take a percentile
             # of, and nodes report 0 for it; counting those would pull
@@ -118,9 +144,13 @@ def parse_fee_history(result: Any) -> tuple[int, int]:
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError(
             f"malformed eth_feeHistory response: {result!r}") from exc
-    # median_low keeps the result one of the observed values (an int).
-    tip = statistics.median_low(tips) if tips else 0
-    return tip, oldest_block + len(gas_used_ratios) - 1
+    latest_block = oldest_block + len(gas_used_ratios) - 1
+    if not per_block:
+        return 0, 0, latest_block
+    # median_low keeps each result one of the observed values (an int).
+    conservative_tip = statistics.median_low([low for low, _ in per_block])
+    tip = statistics.median_low([typical for _, typical in per_block])
+    return conservative_tip, tip, latest_block
 
 
 class FeeHistoryTipCache:
@@ -198,7 +228,7 @@ class FeeHistoryTipCache:
                 return self._usable_after_failure()
             self._last_attempt_monotonic = now
             try:
-                tip, latest_block = await self._fetch()
+                conservative_tip, tip, latest_block = await self._fetch()
             except Exception as exc:
                 self._failures += 1
                 if self._failures == 1:
@@ -217,25 +247,25 @@ class FeeHistoryTipCache:
                 self._failures = 0
             self._sample = FeeHistoryTip(
                 tip=tip,
+                conservative_tip=conservative_tip,
                 latest_block=latest_block,
                 fetched_at_monotonic=time.monotonic(),
             )
             return self._sample
 
-    async def _ask(self, node_url: str) -> tuple[int, int]:
-        """One node's ``(tip, latest_block)``, under the per-node
-        deadline."""
+    async def _ask(self, node_url: str) -> _Answer:
+        """One node's parsed answer, under the per-node deadline."""
         result = await asyncio.wait_for(
             send_rpc_request_once(
                 node_url,
                 "eth_feeHistory",
-                [hex(_BLOCK_COUNT), "latest", [_REWARD_PERCENTILE]],
+                [hex(_BLOCK_COUNT), "latest", _PERCENTILES],
             ),
             timeout=_PER_NODE_TIMEOUT_SECONDS,
         )
         return parse_fee_history(result)
 
-    async def _first_answer(self, node_urls: list[str]) -> tuple[int, int]:
+    async def _first_answer(self, node_urls: list[str]) -> _Answer:
         """Ask trusted nodes one at a time, primary first. Raises the
         last node's error if all of them fail."""
         last_exc: Exception | None = None
@@ -248,7 +278,7 @@ class FeeHistoryTipCache:
             raise ValueError("no ethereum node URL configured")
         raise last_exc
 
-    async def _fetch(self) -> tuple[int, int]:
+    async def _fetch(self) -> _Answer:
         if not self._public_nodes:
             return await self._first_answer(self._ethereum_node_urls)
 
@@ -261,7 +291,7 @@ class FeeHistoryTipCache:
         order = (
             self._ethereum_node_urls[start:] + self._ethereum_node_urls[:start]
         )
-        answers: list[tuple[int, int]] = []
+        answers: list[_Answer] = []
         last_exc: Exception | None = None
         for node_url in order:
             try:
@@ -270,13 +300,15 @@ class FeeHistoryTipCache:
                 last_exc = exc
                 continue
             if len(answers) == 2:
-                # Lower tip (see the module docstring), and the lower
-                # block number to go with it: a node claiming a block
+                # Lower tips (see the module docstring), and the lower
+                # block number to go with them: a node claiming a block
                 # far ahead must not be able to set the head the bundle
                 # sender counts pending blocks from.
+                first, second = answers
                 return (
-                    min(answers[0][0], answers[1][0]),
-                    min(answers[0][1], answers[1][1]),
+                    min(first[0], second[0]),
+                    min(first[1], second[1]),
+                    min(first[2], second[2]),
                 )
         # A single public answer is not used alone; the trusted nodes
         # decide instead.

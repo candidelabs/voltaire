@@ -187,7 +187,7 @@ class Harness:
         self.call_data = "0x1234"
         self.broadcast_result: dict | None = None  # None = accept
         # What eth_feeHistory shows: None = unavailable, else
-        # (tip recent blocks paid, latest block number).
+        # (conservative tip recent blocks paid, latest block number).
         self.fee_history: tuple[int, int] | None = None
         self.sent: list[dict] = []
         self.raw: list[str] = []
@@ -257,7 +257,10 @@ class Harness:
         if self.fee_history is None:
             return None
         tip, latest_block = self.fee_history
-        return SimpleNamespace(tip=tip, latest_block=latest_block)
+        # The typical tip (quoted to users) is far higher; the bundle
+        # sender must not bid it.
+        return SimpleNamespace(
+            conservative_tip=tip, tip=tip * 1000, latest_block=latest_block)
 
     async def _calldata(self, *_a):
         return self.call_data, 500_000, None, []

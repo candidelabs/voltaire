@@ -21,31 +21,37 @@ from voltaire_bundler.gas.fee_history_tip import (
 
 
 def fee_history(tips: list[int], ratios: list[float] | None = None,
-                oldest: int = 100) -> dict:
+                oldest: int = 100, low_tips: list[int] | None = None) -> dict:
+    """An eth_feeHistory result. ``tips`` are the 50th-percentile tips
+    per block, ``low_tips`` the 25th (default: a tenth of ``tips``)."""
+    if low_tips is None:
+        low_tips = [tip // 10 for tip in tips]
     return {
         "oldestBlock": hex(oldest),
         "baseFeePerGas": ["0x1"] * (len(tips) + 1),
         "gasUsedRatio": ratios if ratios is not None else [0.5] * len(tips),
-        "reward": [[hex(tip)] for tip in tips],
+        "reward": [[hex(low), hex(tip)] for low, tip in zip(low_tips, tips)],
     }
 
 
 def test_tip_is_the_median_across_blocks():
     # One block of near-zero tips and one spike do not set the value.
-    tip, latest = parse_fee_history(fee_history([7, 1000, 1200, 900, 10**12]))
+    low, tip, latest = parse_fee_history(fee_history(
+        [7, 1000, 1200, 900, 10**12], low_tips=[1, 50, 60, 40, 10**9]))
     assert tip == 1000
+    assert low == 50
     assert latest == 104
 
 
 def test_empty_blocks_are_left_out_of_the_median():
-    tip, latest = parse_fee_history(
+    low, tip, latest = parse_fee_history(
         fee_history([0, 0, 0, 800, 1000], [0, 0, 0, 0.4, 0.9]))
-    assert tip == 800
+    assert (low, tip) == (80, 800)
     assert latest == 104
 
 
 def test_all_blocks_empty_gives_zero():
-    assert parse_fee_history(fee_history([0, 0], [0, 0])) == (0, 101)
+    assert parse_fee_history(fee_history([0, 0], [0, 0])) == (0, 0, 101)
 
 
 @pytest.mark.parametrize("bad", [
@@ -54,8 +60,10 @@ def test_all_blocks_empty_gives_zero():
     {"oldestBlock": "0x1", "gasUsedRatio": [0.5]},              # no reward
     {"oldestBlock": "0x1", "gasUsedRatio": [0.5], "reward": []},
     {"oldestBlock": "0x1", "gasUsedRatio": [], "reward": []},
-    {"oldestBlock": "zz", "gasUsedRatio": [0.5], "reward": [["0x1"]]},
+    {"oldestBlock": "zz", "gasUsedRatio": [0.5], "reward": [["0x1", "0x2"]]},
     {"oldestBlock": "0x1", "gasUsedRatio": [0.5], "reward": [[]]},
+    # Only one of the two requested percentiles came back.
+    {"oldestBlock": "0x1", "gasUsedRatio": [0.5], "reward": [["0x1"]]},
 ])
 def test_malformed_response_is_rejected(bad):
     with pytest.raises(ValueError):
@@ -86,8 +94,10 @@ async def test_cache_fetches_once_per_validity_period(monkeypatch):
     first = await cache.get()
     second = await cache.get()
     assert first is second
-    assert (first.tip, first.latest_block) == (1000, 102)
-    assert node.calls == [("http://a", "eth_feeHistory", ["0xa", "latest", [50]])]
+    assert (first.conservative_tip, first.tip, first.latest_block) == (
+        100, 1000, 102)
+    assert node.calls == [
+        ("http://a", "eth_feeHistory", ["0xa", "latest", [25, 50]])]
 
 
 @pytest.mark.asyncio
@@ -159,7 +169,8 @@ async def test_public_nodes_need_two_answers_and_the_lower_tip_wins(
                 fee_history([10**12], oldest=500),   # inflated
                 fee_history([1000], oldest=100))
     sample = await public_cache(["http://a", "http://b", "http://c"]).get()
-    assert (sample.tip, sample.latest_block) == (1000, 100)
+    assert (sample.conservative_tip, sample.tip, sample.latest_block) == (
+        100, 1000, 100)
     # The paid node was not asked.
     assert [call[0] for call in node.calls] == ["http://a", "http://b"]
 

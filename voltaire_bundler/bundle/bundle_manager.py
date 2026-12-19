@@ -842,7 +842,10 @@ class BundlerManager:
         Only called while a bundle tx is pending at the bundler's nonce.
         Returns a value once that has lasted FEE_HISTORY_TIP_AFTER_BLOCKS
         blocks and eth_feeHistory shows recent blocks paying more than
-        the node quotes. The value is the eth_feeHistory tip, limited to
+        the node quotes. The value is the conservative eth_feeHistory
+        tip (the lower percentile; voltaire_feesPerGas quotes users the
+        higher one, and the replacement steps climb from here if this is
+        still not enough), limited to
         what the userops themselves pay or, where they pay less, to
         FEE_HISTORY_TIP_SUBSIDY_PERCENT of the node's gas price.
         """
@@ -868,7 +871,7 @@ class BundlerManager:
             gas_price_snapshot.max_fee_per_gas
             * FEE_HISTORY_TIP_SUBSIDY_PERCENT // 100,
         )
-        market_tip = min(sample.tip, affordable_tip)
+        market_tip = min(sample.conservative_tip, affordable_tip)
         if market_tip <= node_tip:
             return None
         logging.info(
@@ -876,9 +879,9 @@ class BundlerManager:
             f"the node's tip quote ({node_tip} wei); pricing the tip from "
             f"eth_feeHistory instead: {market_tip} wei"
             + (
-                f" (recent blocks paid {sample.tip} wei; limited to what "
+                f" (recent blocks paid {sample.conservative_tip} wei; limited to what "
                 "the user operations pay or the subsidy ceiling)"
-                if market_tip < sample.tip else ""
+                if market_tip < sample.conservative_tip else ""
             )
             + "."
         )
