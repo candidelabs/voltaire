@@ -17,15 +17,21 @@ either:
 - the typical tip (50th percentile): ``voltaire_feesPerGas`` reports the
   larger of this and the node's quote, so userops arrive carrying a tip
   that can land.
-- the conservative tip (25th percentile): the bundle sender switches to
-  it once a bundle tx has stayed pending for a few blocks at the node's
-  quote (see ``BundlerManager._market_tip_for_pending_bundle``). Users
-  are quoted the higher figure and the bundler bids the lower one first,
-  so it keeps the difference when the lower one lands.
+- the conservative tip (25th percentile): what the bundler itself
+  works with. The bundle sender bids the lower of this and the node's
+  quote first and moves to the higher of the two once the bundle tx has
+  stayed pending for a few blocks (see
+  ``BundlerManager._bundle_tip_quote``), and a submitted userop only has
+  to cover the lower of the two (``GasManager.verify_gas_fees_and_get_price``).
+  The node's quote is not always the lower one: on mainnet it is a few
+  wei against 0.001 gwei here, on OP Mainnet it is a configured 0.001
+  gwei suggestion against 0.000001 gwei actually paid. Users are quoted
+  the typical figure and the bundler bids below it, so it keeps the
+  difference when the lower bid lands.
 
 Fetched on demand and reused for ``validity_seconds``; nothing is polled
-in the background, so a bundler whose bundles land at the node's quote
-and whose users do not call ``voltaire_feesPerGas`` never sends this RPC.
+in the background, so an idle bundler never sends this RPC and a busy
+one sends it at most once per validity period.
 Every failure is soft: ``get`` returns None (or a recent earlier sample)
 and the callers carry on with the node's quote.
 
@@ -106,11 +112,14 @@ _CHAINS_WITHOUT_USABLE_TIP: frozenset[int] = frozenset(
 class FeeHistoryTip:
     """One ``eth_feeHistory`` sample. Both tips are the median, over the
     sampled non-empty blocks, of the tip at one percentile of the block's
-    gas, in wei; 0 when every sampled block was empty."""
+    gas, in wei. Both are None when every sampled block was empty: that
+    says nothing about what a transaction has to pay (the chain may
+    still enforce a minimum), so callers keep the node's quote."""
     # At ``_TYPICAL_PERCENTILE``: reported by voltaire_feesPerGas.
-    tip: int
-    # At ``_CONSERVATIVE_PERCENTILE``: bid by the bundle sender.
-    conservative_tip: int
+    tip: int | None
+    # At ``_CONSERVATIVE_PERCENTILE``: bid by the bundle sender and
+    # enforced on submitted userops.
+    conservative_tip: int | None
     # Number of the newest block in the sample. The bundle sender counts
     # how many blocks a bundle tx has stayed pending with it.
     latest_block: int
@@ -119,7 +128,7 @@ class FeeHistoryTip:
 
 # What one node's answer parses to:
 # (conservative_tip, tip, latest_block).
-_Answer = tuple[int, int, int]
+_Answer = tuple[int | None, int | None, int]
 
 
 def parse_fee_history(result: Any) -> _Answer:
@@ -146,11 +155,18 @@ def parse_fee_history(result: Any) -> _Answer:
             f"malformed eth_feeHistory response: {result!r}") from exc
     latest_block = oldest_block + len(gas_used_ratios) - 1
     if not per_block:
-        return 0, 0, latest_block
+        return None, None, latest_block
     # median_low keeps each result one of the observed values (an int).
     conservative_tip = statistics.median_low([low for low, _ in per_block])
     tip = statistics.median_low([typical for _, typical in per_block])
     return conservative_tip, tip, latest_block
+
+
+def _lower(first: int | None, second: int | None) -> int | None:
+    """The lower of two nodes' tips; None (no data) if either has none."""
+    if first is None or second is None:
+        return None
+    return min(first, second)
 
 
 class FeeHistoryTipCache:
@@ -306,8 +322,8 @@ class FeeHistoryTipCache:
                 # sender counts pending blocks from.
                 first, second = answers
                 return (
-                    min(first[0], second[0]),
-                    min(first[1], second[1]),
+                    _lower(first[0], second[0]),
+                    _lower(first[1], second[1]),
                     min(first[2], second[2]),
                 )
         # A single public answer is not used alone; the trusted nodes

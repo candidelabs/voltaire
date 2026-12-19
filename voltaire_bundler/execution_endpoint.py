@@ -808,6 +808,7 @@ class ExecutionEndpoint(Endpoint):
             # bid with when its bundle does not land at that tip.
             if (
                 fee_history_tip is not None
+                and fee_history_tip.tip is not None
                 and fee_history_tip.tip > max_priority_fee_per_gas
             ):
                 # eth_gasPrice is the base fee plus the node's own tip

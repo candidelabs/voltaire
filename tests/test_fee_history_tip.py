@@ -50,8 +50,9 @@ def test_empty_blocks_are_left_out_of_the_median():
     assert latest == 104
 
 
-def test_all_blocks_empty_gives_zero():
-    assert parse_fee_history(fee_history([0, 0], [0, 0])) == (0, 0, 101)
+def test_all_blocks_empty_gives_no_tip():
+    # Not zero: empty blocks say nothing about what a tx has to pay.
+    assert parse_fee_history(fee_history([0, 0], [0, 0])) == (None, None, 101)
 
 
 @pytest.mark.parametrize("bad", [
@@ -176,6 +177,13 @@ async def test_public_nodes_need_two_answers_and_the_lower_tip_wins(
 
 
 @pytest.mark.asyncio
+async def test_public_node_without_data_gives_no_tip(monkeypatch):
+    Node(monkeypatch, fee_history([0], [0]), fee_history([1000]))
+    sample = await public_cache(["http://a", "http://b"]).get()
+    assert (sample.conservative_tip, sample.tip) == (None, None)
+
+
+@pytest.mark.asyncio
 async def test_public_fetch_starts_from_the_next_node_each_time(monkeypatch):
     node = Node(monkeypatch, *[fee_history([1000])] * 4)
     cache = public_cache(["http://a", "http://b", "http://c"])
@@ -271,6 +279,14 @@ async def test_fees_per_gas_reports_the_larger_tip(monkeypatch):
 @pytest.mark.asyncio
 async def test_fees_per_gas_keeps_a_node_quote_above_the_history(monkeypatch):
     sample = SimpleNamespace(tip=5, latest_block=1)
+    assert await fees_per_gas(monkeypatch, 450_000_000, 8, sample) == (
+        buffered(450_000_000), buffered(8))
+
+
+@pytest.mark.asyncio
+async def test_fees_per_gas_with_only_empty_blocks_is_the_node_quote(
+        monkeypatch):
+    sample = SimpleNamespace(tip=None, conservative_tip=None, latest_block=1)
     assert await fees_per_gas(monkeypatch, 450_000_000, 8, sample) == (
         buffered(450_000_000), buffered(8))
 

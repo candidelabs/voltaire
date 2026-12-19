@@ -108,15 +108,15 @@ REPLACEMENT_FEE_CAP_HEADROOM_PERCENT = 200
 # low for full blocks), and one replacement step is worth its cost.
 STUCK_REBROADCAST_PATIENCE_S = 30.0
 
-# How many blocks a bundle tx may stay pending at the node's
-# eth_maxPriorityFeePerGas quote before its tip is priced from
-# eth_feeHistory instead (see gas/fee_history_tip.py). The node's quote
-# goes first because it is the cheaper of the two and, when it lands,
-# the bundler keeps the difference to what the userops pay. Counted in
-# blocks, not send attempts or seconds, so it means the same on a 12 s
-# chain and a 2 s one. The count starts at the first re-send (that is
-# when the bundler first looks at the chain head for this tx), so in
-# practice the switch comes two to three blocks after the first send.
+# Two tip quotes exist for a bundle tx: the node's
+# eth_maxPriorityFeePerGas and the conservative tip recent blocks paid
+# (eth_feeHistory, see gas/fee_history_tip.py). Neither is reliably the
+# lower one. The bundle tx is first sent at the LOWER of the two, which
+# is also all a submitted userop has to cover, and moves to the HIGHER
+# of the two once it has stayed pending this many blocks. The lower one
+# goes first because, when it lands, the bundler keeps the difference
+# to what the userops pay. Counted in blocks, not send attempts or
+# seconds, so it means the same on a 12 s chain and a 2 s one.
 FEE_HISTORY_TIP_AFTER_BLOCKS = 2
 
 # Ceiling on the eth_feeHistory tip the bundler pays out of its own
@@ -185,8 +185,9 @@ class SentBundleFees:
     # time.monotonic() when a tx with these fees was first accepted;
     # drives STUCK_REBROADCAST_PATIENCE_S.
     sent_at: float = field(default_factory=time.monotonic)
-    # Chain head seen at the first re-send while a tx was pending at
-    # this nonce; None until then. Carried over to the records of later
+    # Chain head when the first tx at this nonce was sent (or, if
+    # eth_feeHistory was unavailable then, at the first re-send that
+    # had it); None until known. Carried over to the records of later
     # replacements at the same nonce, so it measures how long the nonce
     # has been stuck, not the latest tx. Drives
     # FEE_HISTORY_TIP_AFTER_BLOCKS.
@@ -502,18 +503,9 @@ class BundlerManager:
         self.entrypoint_v9_reentrant = load_bytecode("EntryPointV9Reentrant.json")
         self.gas_price_cache = gas_price_cache
         # Tips recent blocks actually paid (eth_feeHistory), fetched on
-        # demand. Also read by voltaire_feesPerGas in ExecutionEndpoint,
-        # so both share one cached sample. Asks the same nodes as the
-        # gas-price cache: the public list when --gas_price_node_url is
-        # set (with the bundler's own nodes as the trusted fallback),
-        # otherwise the bundler's own nodes.
-        self.fee_history_tips = FeeHistoryTipCache(
-            gas_price_cache.node_urls,
-            chain_id,
-            is_legacy_mode,
-            public_nodes=gas_price_cache.public_nodes,
-            fallback_node_urls=gas_price_cache.fallback_node_urls,
-        )
+        # demand. Owned by the gas-price cache, so the userop fee check
+        # and voltaire_feesPerGas share the same cached sample.
+        self.fee_history_tips = gas_price_cache.fee_history_tips
         # Ceiling on a bundle tx's tip, as a multiple of the tip sent at
         # normal price; 0 = no ceiling. See bundle_tip_cap.
         self.bundle_tip_cap_multiplier = bundle_tip_cap_multiplier
@@ -830,62 +822,79 @@ class BundlerManager:
             return False
         return bool(self._monitor_set_for_entrypoint(last_sent.entrypoint))
 
-    async def _market_tip_for_pending_bundle(
+    async def _bundle_tip_quote(
         self,
-        last_sent: SentBundleFees,
+        last_sent: SentBundleFees | None,
         user_operations: list[UserOperationV7V8V9] | list[UserOperationV6],
         gas_price_snapshot: GasPriceSnapshot,
-    ) -> int | None:
-        """Tip quote to price the bundle tx from in place of the node's
-        eth_maxPriorityFeePerGas, or None to stay on the node's quote.
+        was_refused: bool,
+    ) -> tuple[int, int | None]:
+        """The tip quote to price the bundle tx from, and the chain head
+        (None when eth_feeHistory gave none).
 
-        Only called while a bundle tx is pending at the bundler's nonce.
-        Returns a value once that has lasted FEE_HISTORY_TIP_AFTER_BLOCKS
-        blocks and eth_feeHistory shows recent blocks paying more than
-        the node quotes. The value is the conservative eth_feeHistory
-        tip (the lower percentile; voltaire_feesPerGas quotes users the
-        higher one, and the replacement steps climb from here if this is
-        still not enough), limited to
-        what the userops themselves pay or, where they pay less, to
-        FEE_HISTORY_TIP_SUBSIDY_PERCENT of the node's gas price.
+        Two quotes are available: the node's eth_maxPriorityFeePerGas
+        and the conservative tip recent blocks paid (eth_feeHistory).
+
+        - The LOWER of the two for a first send and while the tx has
+          been pending fewer than FEE_HISTORY_TIP_AFTER_BLOCKS blocks.
+        - The HIGHER of the two once it has been pending that long, or
+          when ``was_refused`` (a pool turned a bundle tx down as
+          underpriced, so the lower quote is below what nodes take).
+          Where the higher one is the eth_feeHistory tip, it is limited
+          to what the userops themselves pay or, where they pay less,
+          to FEE_HISTORY_TIP_SUBSIDY_PERCENT of the node's gas price.
+          The node's quote is not limited: it is what every bundle was
+          sent at before eth_feeHistory was consulted at all.
+
+        With no usable eth_feeHistory sample this is the node's quote.
         """
-        sample = await self.fee_history_tips.get()
         node_tip = gas_price_snapshot.max_priority_fee_per_gas
-        if sample is None or node_tip is None:
-            return None
-        if last_sent.pending_since_block is None:
-            # First re-send at this nonce: start counting blocks here.
-            last_sent.pending_since_block = sample.latest_block
-            return None
-        blocks_pending = sample.latest_block - last_sent.pending_since_block
-        if blocks_pending < FEE_HISTORY_TIP_AFTER_BLOCKS:
-            return None
-        # The bundler is refunded at most the lowest tip in the bundle
-        # on every unit of gas, so that is the tip it can pay for free.
-        user_operations_tip = min(
-            user_operation.max_priority_fee_per_gas
-            for user_operation in user_operations
-        )
-        affordable_tip = max(
-            user_operations_tip,
-            gas_price_snapshot.max_fee_per_gas
-            * FEE_HISTORY_TIP_SUBSIDY_PERCENT // 100,
-        )
-        market_tip = min(sample.conservative_tip, affordable_tip)
-        if market_tip <= node_tip:
-            return None
-        logging.info(
-            f"Bundle transaction pending for {blocks_pending} blocks at "
-            f"the node's tip quote ({node_tip} wei); pricing the tip from "
-            f"eth_feeHistory instead: {market_tip} wei"
-            + (
-                f" (recent blocks paid {sample.conservative_tip} wei; limited to what "
-                "the user operations pay or the subsidy ceiling)"
-                if market_tip < sample.conservative_tip else ""
+        assert node_tip is not None
+        sample = await self.fee_history_tips.get()
+        if sample is None:
+            return node_tip, None
+        chain_head = sample.latest_block
+        recent_tip = sample.conservative_tip
+        if recent_tip is None:
+            return node_tip, chain_head
+
+        blocks_pending = 0
+        if last_sent is not None:
+            if last_sent.pending_since_block is None:
+                last_sent.pending_since_block = chain_head
+            blocks_pending = chain_head - last_sent.pending_since_block
+        lower_tip = min(node_tip, recent_tip)
+        if not was_refused and blocks_pending < FEE_HISTORY_TIP_AFTER_BLOCKS:
+            return lower_tip, chain_head
+
+        higher_tip = node_tip
+        if recent_tip > node_tip:
+            # The bundler is refunded at most the lowest tip in the
+            # bundle on every unit of gas, so that is the tip it can
+            # pay for free.
+            user_operations_tip = min(
+                user_operation.max_priority_fee_per_gas
+                for user_operation in user_operations
             )
-            + "."
-        )
-        return market_tip
+            affordable_tip = max(
+                user_operations_tip,
+                gas_price_snapshot.max_fee_per_gas
+                * FEE_HISTORY_TIP_SUBSIDY_PERCENT // 100,
+            )
+            higher_tip = max(node_tip, min(recent_tip, affordable_tip))
+        if higher_tip > lower_tip and last_sent is not None:
+            logging.info(
+                (
+                    "A node refused the bundle transaction as underpriced"
+                    if blocks_pending < FEE_HISTORY_TIP_AFTER_BLOCKS
+                    else "Bundle transaction pending for "
+                    f"{blocks_pending} blocks"
+                )
+                + f" at a tip quote of {lower_tip} wei; pricing the tip "
+                f"from the higher quote: {higher_tip} wei (node quotes "
+                f"{node_tip} wei, recent blocks paid {recent_tip} wei)."
+            )
+        return higher_tip, chain_head
 
     async def _send_bundle_locked(
         self,
@@ -992,21 +1001,15 @@ class BundlerManager:
                 * (gas_price_percentage_multiplier / 100)
             ))
 
-        block_max_priority_fee_per_gas_dec_mod: int | None = None
-        # The tip quote the bundle tx and its ceiling are priced from:
-        # the node's eth_maxPriorityFeePerGas, replaced further down by
-        # the eth_feeHistory tip once a bundle tx has stayed pending.
-        quoted_tip: int | None = None
-        # skip eth_maxPriorityFeePerGas in legacy mode and on HyperEVM —
-        # the cache also skips fetching it in these cases, so the snapshot
-        # value is None.
-        if not (
+        # No tip in legacy mode and on HyperEVM — the cache also skips
+        # fetching eth_maxPriorityFeePerGas in these cases, so the
+        # snapshot value is None. The tip itself is worked out further
+        # down, once it is known whether a bundle tx is already pending
+        # at this nonce.
+        has_tip = not (
             self.is_legacy_mode or
             self.chain_id == 999 or self.chain_id == 998
-        ):
-            assert gas_price_snapshot.max_priority_fee_per_gas is not None
-            quoted_tip = gas_price_snapshot.max_priority_fee_per_gas
-            block_max_priority_fee_per_gas_dec_mod = scaled_tip(quoted_tip)
+        )
 
         def sign_bundle_tx(
             max_fee_per_gas: int, max_priority_fee_per_gas: int | None
@@ -1090,25 +1093,31 @@ class BundlerManager:
             )
             return
 
-        # A bundle tx that has stayed pending for a few blocks at the
-        # node's tip quote is re-priced from what recent blocks actually
-        # paid (see FEE_HISTORY_TIP_AFTER_BLOCKS). The fee cap is raised
-        # by the same amount: eth_gasPrice only leaves room for the
-        # node's own tip suggestion on top of the base fee, and the tip
-        # actually paid is limited to fee cap minus base fee.
+        # The tip quote the bundle tx and its ceiling are priced from
+        # (see _bundle_tip_quote). Where it is above the node's own
+        # quote the fee cap is raised by the difference: eth_gasPrice
+        # only leaves room for the node's tip suggestion on top of the
+        # base fee, and the tip actually paid is limited to fee cap
+        # minus base fee.
+        block_max_priority_fee_per_gas_dec_mod: int | None = None
+        quoted_tip: int | None = None
+        chain_head: int | None = None
         fee_cap_lift = 0
-        if last_sent is not None and quoted_tip is not None:
-            assert block_max_priority_fee_per_gas_dec_mod is not None
-            market_tip = await self._market_tip_for_pending_bundle(
-                last_sent, user_operations, gas_price_snapshot)
-            if market_tip is not None:
-                fee_cap_lift = (
-                    scaled_tip(market_tip)
-                    - block_max_priority_fee_per_gas_dec_mod
-                )
-                quoted_tip = market_tip
-                block_max_priority_fee_per_gas_dec_mod += fee_cap_lift
-                block_max_fee_per_gas_dec_mod += fee_cap_lift
+        if has_tip:
+            assert gas_price_snapshot.max_priority_fee_per_gas is not None
+            quoted_tip, chain_head = await self._bundle_tip_quote(
+                last_sent, user_operations, gas_price_snapshot,
+                # Above 100% only after a pool refused a bundle tx from
+                # this EOA as underpriced.
+                was_refused=gas_price_percentage_multiplier > 100,
+            )
+            block_max_priority_fee_per_gas_dec_mod = scaled_tip(quoted_tip)
+            fee_cap_lift = max(
+                0,
+                block_max_priority_fee_per_gas_dec_mod
+                - scaled_tip(gas_price_snapshot.max_priority_fee_per_gas),
+            )
+            block_max_fee_per_gas_dec_mod += fee_cap_lift
 
         # Ceilings on what is actually paid (--bundle_tip_cap_multiplier).
         # They bound the replacement steps below AND the 30%-per-retry
@@ -1116,7 +1125,7 @@ class BundlerManager:
         # the normal one. EIP-1559: the tip. Legacy mode: the gas price
         # itself, which is paid in full. The tip ceiling is measured
         # against the quote in use, so it does not hold the tip at the
-        # node's quote once the eth_feeHistory tip has taken over.
+        # lower quote once the higher one has taken over.
         max_tip: int | None = None
         max_fee: int | None = None
         min_replacement_fee: int | None = None
@@ -1379,9 +1388,10 @@ class BundlerManager:
                     tx_ids={tx_id},
                     entrypoint=entrypoint,
                     # A replacement at the same nonce keeps the block
-                    # the nonce has been stuck since.
+                    # the nonce has been stuck since; a first tx starts
+                    # the count at the current head.
                     pending_since_block=(
-                        None if last_sent is None
+                        chain_head if last_sent is None
                         else last_sent.pending_since_block
                     ),
                 )
