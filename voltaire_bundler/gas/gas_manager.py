@@ -134,6 +134,36 @@ class GasManager(ABC, Generic[UserOperationType]):
                 block_max_fee_per_gas - block_max_priority_fee_per_gas, 1
             )
 
+            # The node's tip quote is not always what the chain needs:
+            # some nodes return a configured suggestion well above what
+            # blocks actually take (OP Mainnet: 0.001 gwei quoted,
+            # 0.000001 gwei paid, on a base fee of the same order), and
+            # holding userops to it rejects ones priced at the market.
+            # Where recent blocks paid less (eth_feeHistory, the
+            # conservative percentile), require the base fee plus that
+            # lower tip instead. The bundle sender bids the same lower
+            # tip first, so a userop accepted here still covers the
+            # bundle tx it goes into. Never raises the requirement: a
+            # higher eth_feeHistory tip is only recommended, through
+            # voltaire_feesPerGas, not enforced.
+            fee_history_tip = await self.gas_price_cache.fee_history_tips.get()
+            if (
+                fee_history_tip is not None
+                and fee_history_tip.conservative_tip is not None
+                and fee_history_tip.conservative_tip
+                < block_max_priority_fee_per_gas
+            ):
+                block_max_fee_per_gas = (
+                    estimated_base_fee + fee_history_tip.conservative_tip
+                )
+                block_max_fee_per_gas_with_tolerance = math.ceil(
+                    block_max_fee_per_gas
+                    * (1 - (enforce_gas_price_tolerance / 100))
+                )
+                block_max_fee_per_gas_with_tolerance_hex = hex(
+                    block_max_fee_per_gas_with_tolerance
+                )
+
             if max_fee_per_gas < estimated_base_fee:
                 logging.debug(
                     "gas-fee rejection on chain %s: maxFeePerGas=%s is "
@@ -158,7 +188,7 @@ class GasManager(ABC, Generic[UserOperationType]):
                 logging.debug(
                     "gas-fee rejection on chain %s: min(maxFeePerGas=%s, "
                     "estimatedBaseFee=%s + maxPriorityFeePerGas=%s) = %s "
-                    "< min=%s (node gas price %s, tolerance %s%%); a "
+                    "< min=%s (required gas price %s, tolerance %s%%); a "
                     "tolerance of at least %s%% "
                     "(--enforce_gas_price_tolerance) would have accepted "
                     "this userop",
