@@ -20,6 +20,9 @@ competes with the one already pending at that nonce. These pin:
   it has been pending STUCK_REBROADCAST_PATIENCE_S
 - EntryPoints sharing a bundler key take turns on its nonce instead of
   replacing each other's bundle
+- a bundle tx still pending after FEE_HISTORY_TIP_AFTER_BLOCKS blocks is
+  re-priced from the eth_feeHistory tip, within what the userops pay or
+  the subsidy ceiling
 
 The scenario is the Sepolia one: base fee rising a few percent per round
 and a 2-3 wei tip, where a plain re-quote is a few percent dearer on the
@@ -183,6 +186,9 @@ class Harness:
         self.nonce = 7
         self.call_data = "0x1234"
         self.broadcast_result: dict | None = None  # None = accept
+        # What eth_feeHistory shows: None = unavailable, else
+        # (tip recent blocks paid, latest block number).
+        self.fee_history: tuple[int, int] | None = None
         self.sent: list[dict] = []
         self.raw: list[str] = []
 
@@ -212,6 +218,7 @@ class Harness:
         manager.user_operations_to_monitor_v8 = {}
         manager.user_operations_to_monitor_v9 = {}
         manager.gas_price_cache = SimpleNamespace(get_snapshot=self._snapshot)
+        manager.fee_history_tips = SimpleNamespace(get=self._fee_history)
         manager._secret_for_mempool = lambda _m: (BUNDLER, PRIVATE_KEY)
         manager.create_bundle_calldata_and_estimate_gas = self._calldata
         manager.bundle_transaction_gas = lambda gas: gas
@@ -227,12 +234,14 @@ class Harness:
         self.manager = manager
         self.ops = [SimpleNamespace(
             user_operation_hash="0x" + "a7" * 32,
+            max_priority_fee_per_gas=2,
             sender_address="0x" + "aa" * 20,
             factory_address_lowercase=None,
             paymaster_address_lowercase=None,
         )]
         self.ops_v9 = [SimpleNamespace(
             user_operation_hash="0x" + "a9" * 32,
+            max_priority_fee_per_gas=2,
             sender_address="0x" + "bb" * 20,
             factory_address_lowercase=None,
             paymaster_address_lowercase=None,
@@ -243,6 +252,12 @@ class Harness:
             max_fee_per_gas=self.gas_price,
             max_priority_fee_per_gas=self.tip,
         )
+
+    async def _fee_history(self):
+        if self.fee_history is None:
+            return None
+        tip, latest_block = self.fee_history
+        return SimpleNamespace(tip=tip, latest_block=latest_block)
 
     async def _calldata(self, *_a):
         return self.call_data, 500_000, None, []
@@ -713,3 +728,109 @@ async def test_give_up_resets_a_multiplier_past_the_cap(monkeypatch):
     manager.gas_price_percentage_multiplier[BUNDLER] = 630
     assert await manager._should_reset_multiplier_on_give_up(BUNDLER)
     assert calls == []
+
+
+# --- eth_feeHistory tip for a bundle tx that stays pending ----------------
+
+
+async def pending_for_blocks(harness, blocks: int, market_tip: int):
+    """First send, a re-send that starts the block count, then a
+    re-send ``blocks`` blocks later with recent blocks paying
+    ``market_tip``."""
+    harness.fee_history = (market_tip, 100)
+    await harness.send()
+    await harness.send()
+    harness.fee_history = (market_tip, 100 + blocks)
+    await harness.send()
+
+
+@pytest.mark.asyncio
+async def test_first_send_does_not_ask_for_the_fee_history(harness):
+    async def must_not_be_called():
+        raise AssertionError("eth_feeHistory fetched with nothing pending")
+    harness.manager.fee_history_tips = SimpleNamespace(get=must_not_be_called)
+    await harness.send()
+    assert harness.fees() == [(quoted(100_000), 3)]
+
+
+@pytest.mark.asyncio
+async def test_pending_tx_keeps_the_node_tip_for_the_first_blocks(harness):
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS - 1, market_tip=1000)
+    # Three sends of the identical tx: the node's quote is still in use.
+    assert harness.fees() == [(quoted(100_000), 3)] * 3
+    assert len(set(harness.raw)) == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_tx_switches_to_the_fee_history_tip(harness):
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=1000)
+    lift = quoted(1000) - 3
+    assert harness.fees()[:2] == [(quoted(100_000), 3)] * 2
+    # One replacement straight to the market tip, not 12.5% steps, with
+    # the fee cap (twice the gas price for a replacement) lifted by the
+    # same amount so the tip fits under it.
+    assert harness.fees()[2] == (200_000 + lift, quoted(1000))
+
+
+@pytest.mark.asyncio
+async def test_fee_history_tip_is_not_held_by_the_node_quote_ceiling(harness):
+    # 5x the node's normal tip is 15 wei; the market tip is far above.
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=50_000)
+    assert harness.fees()[2][1] == quoted(50_000)
+
+
+@pytest.mark.asyncio
+async def test_fee_history_tip_below_the_node_quote_changes_nothing(harness):
+    harness.tip = 500
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=400)
+    assert len(set(harness.raw)) == 1
+
+
+@pytest.mark.asyncio
+async def test_unavailable_fee_history_changes_nothing(harness):
+    await harness.send()
+    await harness.send()
+    await harness.send()
+    assert len(set(harness.raw)) == 1
+
+
+@pytest.mark.asyncio
+async def test_bundler_subsidy_of_the_market_tip_is_bounded(harness):
+    # The userop pays a 2 wei tip and recent blocks paid 1 gwei: the
+    # bundler covers the difference only up to the node's gas price.
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=10**9)
+    assert harness.fees()[2][1] == quoted(100_000)
+
+
+@pytest.mark.asyncio
+async def test_market_tip_the_user_operations_pay_is_not_bounded(harness):
+    harness.ops[0].max_priority_fee_per_gas = 2 * 10**9
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=10**9)
+    assert harness.fees()[2][1] == quoted(10**9)
+
+
+@pytest.mark.asyncio
+async def test_block_count_survives_a_replacement_at_the_same_nonce(harness):
+    harness.fee_history = (1000, 100)
+    await harness.send()
+    await harness.send()            # block count starts at 100
+    harness.gas_price = 150_000     # quote moved: a replacement is signed
+    await harness.send()
+    harness.fee_history = (1000, 100 + bm.FEE_HISTORY_TIP_AFTER_BLOCKS)
+    await harness.send()
+    assert harness.fees()[-1][1] == quoted(1000)
+
+
+@pytest.mark.asyncio
+async def test_block_count_restarts_at_a_new_nonce(harness):
+    await pending_for_blocks(
+        harness, bm.FEE_HISTORY_TIP_AFTER_BLOCKS, market_tip=1000)
+    harness.nonce = 8
+    await harness.send()
+    assert harness.fees()[-1] == (quoted(100_000), 3)
